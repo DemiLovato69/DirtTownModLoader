@@ -1,0 +1,15 @@
+# Multipliers are read once on first use. Invalid values are ignored.
+# Speeds: 0.5 to 3.0 (tracked crusher: 0.5 to 2.0).
+# Rock yields: 1.0 to 3.0.
+[titan_xr]
+processing_speed = 3.0
+conveyor_speed = 3.0
+rock_yield = 2.0
+
+[tracked_crusher]
+enabled = true
+processing_speed = 1.0
+rock_yield = 2.0
+
+[diagnostics]
+processing_stats = true

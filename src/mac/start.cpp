@@ -1,6 +1,7 @@
 #include "backend.h"
 #include "luau.h"
 #include "physics.h"
+#include "settings.h"
 #include <crt_externs.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
@@ -75,9 +76,25 @@ __attribute__((constructor)) static void start() {
         return;
     }
     std::fprintf(stderr, "Titan: ARM64 callbacks installed\n");
-    if (*_NSGetArgc() == 2 && std::strcmp((*_NSGetArgv())[1], "--version") == 0 &&
-        std::atexit(smokeAtExit) != 0) {
+    const bool smoke = *_NSGetArgc() == 2 && std::strcmp((*_NSGetArgv())[1], "--version") == 0;
+    if (smoke && std::atexit(smokeAtExit) != 0) {
         titan::installCrusherBackend(nullptr, "could not register Luau VM check");
         std::fprintf(stderr, "Titan: could not register Luau VM check; bootstrap not ready\n");
+    }
+    if (!smoke) {
+        const auto& config = titan::settings();
+        if (config.trackedEnabled) {
+            std::fprintf(stderr,
+                "Titan: configured targets: Titan speed=%.3g conveyor=%.3g yield=%.3g; "
+                "Tracked speed=%.3g yield=%.3g; stats=%s\n",
+                config.titanSpeed, config.titanConveyor, config.titanYield,
+                config.trackedSpeed, config.trackedYield, config.processingStats ? "on" : "off");
+        } else {
+            std::fprintf(stderr,
+                "Titan: configured targets: Titan speed=%.3g conveyor=%.3g yield=%.3g; "
+                "Tracked=off; stats=%s\n",
+                config.titanSpeed, config.titanConveyor, config.titanYield,
+                config.processingStats ? "on" : "off");
+        }
     }
 }

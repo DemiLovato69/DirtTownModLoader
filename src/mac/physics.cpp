@@ -45,9 +45,10 @@ __attribute__((noinline)) void postUpdate(void* machine, void* world) {
     if (address <= kWorldInSite) return;
     auto* site = reinterpret_cast<void*>(address - kWorldInSite);
     if (read<std::uint8_t>(site, kSessionInSite) != 0) return;
-    auto* L = liveTitanStep(machine);
-    if (!L || !registerTitanStep(machine, L)) return;
-    if (read<std::uint8_t>(site, kSessionInSite) == 0 && liveTitanStep(machine) == L)
+    // This site update calls the render driver synchronously at +0xB86210.
+    // Its render VM is idle here and is available once the game has run its first render.
+    auto* L = registerCrusherScripts(machine);
+    if (L && read<std::uint8_t>(site, kSessionInSite) == 0)
         serviceCrusherBackend(site, L);
 }
 

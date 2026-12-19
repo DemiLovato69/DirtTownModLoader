@@ -2,6 +2,9 @@ CXX = clang++
 CXXFLAGS = -std=c++20 -arch arm64 -fvisibility=hidden -Wall -Wextra -O2
 SOURCES = $(wildcard src/mac/*.cpp)
 TARGET = build/mac/titan.dylib
+WORKSHOP ?= $(GAME)/../../workshop/content/5275590
+export DIRT_TOWN_WORKSHOP = $(if $(filter /%,$(firstword $(WORKSHOP))),$(WORKSHOP),$(CURDIR)/$(WORKSHOP))
+export DIRT_TOWN_CRUSHER_CONFIG = $(CURDIR)/mod_configs/mac_crushers.toml
 
 .PHONY: all check run
 all: $(TARGET)
@@ -17,6 +20,9 @@ else
 check: $(TARGET)
 	$(CXX) $(CXXFLAGS) tests/mac/belt.cpp src/mac/belt.cpp -o build/mac/belt_test
 	build/mac/belt_test
+	mkdir -p build/mac/config
+	$(CXX) $(CXXFLAGS) tests/mac/settings.cpp src/mac/settings.cpp -o build/mac/config/settings_test
+	python3 tests/mac/settings.py
 	python3 tests/mac_start.py --game "$(GAME)"
 endif
 

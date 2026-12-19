@@ -28,7 +28,7 @@ constexpr std::size_t spawnQueue = 0x310;
 constexpr unsigned materialLimit = 16;
 constexpr unsigned grainLimit = 0x80000;
 constexpr unsigned commandLimit = 0x10000;
-constexpr unsigned intakeLimit = 8;
+constexpr unsigned intakeLimit = 64;
 constexpr double grainVolume = 0.00125;
 // The stock simulation widens this float for its per-material volume ledger.
 constexpr double nativeGrainVolume = static_cast<double>(0.00125f);

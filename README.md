@@ -24,27 +24,32 @@ Read [installation and rollback](INSTALL.txt) before upgrading. The first launch
 
 Unpack the **SDK ZIP** in a work folder. [Choose a format](docs/README.md), try an example, then ship only your own mod. Leave the DLL and player settings out of your release. SDK API v5 is unchanged.
 
-## Apple Silicon: Titan XR-1000 development build
+## Apple Silicon: single-player crushers
 
-The source checkout includes an experimental macOS target for [Workshop item 3858541653](https://steamcommunity.com/sharedfiles/filedetails/?id=3858541653), Titan XR-1000 v2, on Dirt Town `25c710534b58` (Steam 27366926). It implements the part of Volsa's `crusher_rocks` interface used by Titan in single player. It does not load Windows DLLs or provide the general extended Luau API.
+The macOS target supports these Steam Workshop controllers on Dirt Town `25c710534b58` (Steam 27366926). Subscribe to the machines you want and enable them in the game's MODS page. They use the Mac loader's built-in processing functions; you don't need `version.dll`, `crusher_rocks.dll` or the Windows `extended luau` setting.
 
-With Xcode Command Line Tools and Python 3, run from the checkout:
+| Machine | Default processing targets per simulation second |
+| --- | --- |
+| [Titan XR-1000 v2](https://steamcommunity.com/sharedfiles/filedetails/?id=3858541653) | 3× jaw and conveyor speed. Up to 1.44 m³ of rock → 2.88 m³ of gravel, or 1.44 m³ of loose material. |
+| [Tracked Crusher-Screener v1](https://steamcommunity.com/sharedfiles/filedetails/?id=3857457528) | Stock rates: 0.14 m³ of rock → 0.28 m³ of gravel and up to 0.20 m³ of loose material in parallel. |
 
-```sh
-make -f Makefile.mac check GAME="/path/to/steamapps/common/Dirt Town"
-```
-
-This builds `build/mac/titan.dylib`, tests the conveyor and checks startup with a temporary copy of the game and `--version`. It does not install the library or open a site. The [controller tests](tests/mac/README.md) run the installed Titan script against simulated inputs. These checks do not establish live gameplay compatibility.
-
-For a gameplay test, start Steam, enable the Workshop item and quit Dirt Town. Launch from the checkout:
+With Steam running and Dirt Town closed, use Xcode Command Line Tools and Python 3 to launch from the checkout:
 
 ```sh
 make -f Makefile.mac run GAME="/path/to/steamapps/common/Dirt Town"
 ```
 
-Use a disposable single-player site. Order the Titan and look for `Titan: registered loader and crusher_rocks for XR-1000 step VM` in the terminal. This confirms the script received the bindings. The startup message alone only confirms the library loaded. A game update or a change to the compiled Workshop script can disable registration.
+This builds `build/mac/titan.dylib` and runs the startup checks before launch. Use `check` instead of `run` for the conveyor, configuration and temporary `--version` tests alone. The [controller tests](tests/mac/README.md) use simulated inputs. Launch normally from Steam to play without the library.
 
-Park, start the engine, press **K**, and feed one small rock. Check that the rock disappears once and gravel comes off the raised conveyor. Press **K** again to drain. Test loose dirt separately. Empty the machine before saving or returning it; material in transit isn't saved. Quit and launch normally from Steam to run without the library.
+The default Workshop directory is `steamapps/workshop/content/5275590` in the game's Steam library. With a different library, add `WORKSHOP="/path/to/steamapps/workshop/content/5275590"`. The loader checks the game and controller fingerprints and applies tuning in memory. An update may require new fingerprints and compatibility checks. The terminal should report registration of `titan_xr/xr_step.luau` or `tracked_crusher_mod/step.luau` and `tracked_crusher_mod/render.luau` when the machine runs.
+
+### Operating and tuning
+
+Test on a disposable single-player site. Park, start the engine, press **K**, and feed one small rock. Use **Up/Down** for conveyor height. On Tracked, **Left/Right** moves the side belt; lower it to sort fines and fold it up to send new output to the main belt. On Titan, press **K** again to stop intake and drain. On Tracked, let the belts empty before switching off. Empty both machines before saving or returning them; material in transit isn't saved.
+
+Edit `mod_configs/mac_crushers.toml` in the checkout and restart. `processing_speed` and Titan's `conveyor_speed` are multipliers; `rock_yield` is the volume ratio for qualifying solid rock, not a speed setting. Set both Titan speeds to `1.0` for stock rate targets. Keep yield at `2.0` for the normal conversion. Loose material keeps its volume. Higher yields or a slower belt can limit sustained output.
+
+`processing_stats = true` prints a per-machine report to the terminal about every 10 active simulation seconds. Compare input, accepted output, actual discharge and belt backlog. A rising backlog with rejected placements means the tip cannot discharge fast enough; raise the belt or clear the pile before increasing speed. Reports measure simulation time, so a slow site can deliver less per real-world second.
 
 ## Building the Windows loader from source
 

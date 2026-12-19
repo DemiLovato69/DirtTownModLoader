@@ -21,7 +21,7 @@ std::optional<MaterialId> findGrainMaterial(const std::uint8_t* gameBase, const 
 [[nodiscard]] bool spawnGrain(void* site, CrusherVec3 position, CrusherVec3 velocity,
                               MaterialId material) noexcept;
 
-// Removes up to request.count grains of one material from the throat. Copy
+// Removes up to request.count (at most 64) grains of one material from the throat. Copy
 // the returned name before the site can unload or replace its material table.
 [[nodiscard]] std::optional<CrusherMaterial> collectGrains(void* site,
                                                            const CrusherGrains& request) noexcept;

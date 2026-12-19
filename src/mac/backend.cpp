@@ -3,8 +3,13 @@
 #include "belt.h"
 #include "grains.h"
 #include "rocks.h"
+#include "settings.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
+#include <cstdio>
 #include <limits>
 #include <memory>
 #include <new>
@@ -30,18 +35,60 @@ struct RockWork {
     bool replyCanBeCandidate = false;
 };
 
+struct ProcessingStats {
+    double rock = 0, loose = 0, accepted = 0, discharged = 0;
+    double activeTime = 0, blockedTime = 0, tickDt = 0;
+    std::array<double, 3> backlog{};
+    std::uint64_t attempts = 0, rejected = 0;
+    bool tracked = false, running = false, started = false;
+    bool active = false, blocked = false;
+
+    void recordBelt(const CrusherBelt& request, const CrusherBeltResult& result) noexcept {
+        if (std::isfinite(request.dt) && request.dt > tickDt) tickDt = request.dt;
+        tracked |= request.line != 0;
+        running |= request.speed > 0;
+        backlog[request.line] = result.secondary;
+        active |= result.accepted > 0 || result.poured > 0;
+        if (request.mode == 0) return;
+        accepted += result.accepted;
+        discharged += result.poured;
+        attempts += result.attempts;
+        rejected += result.rejected;
+        blocked |= result.poured == 0 && result.waiting > 0 && result.attempts > 0;
+    }
+
+    void finishTick(CrusherId id) noexcept {
+        started = active || blocked || (running && started);
+        if (started) activeTime += tickDt;
+        if (blocked) blockedTime += tickDt;
+        tickDt = 0;
+        active = blocked = running = false;
+        // Keep counting running time across gaps in feed without emitting empty reports.
+        if (activeTime < 10 || !(rock > 0 || loose > 0 || accepted > 0 || discharged > 0 || attempts)) return;
+        std::fprintf(stderr, "[DirtTown %s crusher %u] %.1f s of active simulation: rock in %.3f m³, loose in %.3f m³, "
+                     "output accepted %.3f m³, discharged %.3f m³ (%.3f m³/s); belt backlog main %.3f, "
+                     "side %.3f, feed %.3f m³; placements rejected %llu/%llu, blocked %.2f s\n",
+                     tracked ? "Tracked" : "Titan", static_cast<unsigned>(id), activeTime, rock, loose, accepted,
+                     discharged, discharged / activeTime, backlog[0], backlog[1], backlog[2],
+                     static_cast<unsigned long long>(rejected), static_cast<unsigned long long>(attempts), blockedTime);
+        rock = loose = accepted = discharged = activeTime = blockedTime = 0;
+        attempts = rejected = 0;
+    }
+};
+
 enum class Step { Unseen, Serviced, Refreshed };
 
 struct Machine {
     CrusherId id = 0;
     bool opened = false;
     Step step = Step::Unseen;
-    RockWork rocks;
-    std::unique_ptr<BeltQueue> belt;
+    std::array<RockWork, 2> rocks;
+    std::array<std::unique_ptr<BeltQueue>, 3> belts;
+    ProcessingStats stats;
 };
 
 struct Runtime {
-    // shortcut: cap concurrent VM records; increase if a site needs more than 64 Titans.
+    // shortcut: cap concurrent VM records; increase if a site needs more than 64 crushers.
     std::unordered_map<void*, Machine> machines;
     std::uintptr_t siteKey = 0;
     // The binding calls session(L) synchronously before calling a backend operation.
@@ -68,7 +115,8 @@ Machine* observeVm(void* L) noexcept {
 
 void expireRequest(Machine& machine) noexcept {
     machine.step = Step::Unseen;
-    machine.rocks.rockRequest.reset();
+    for (auto& work : machine.rocks) work.rockRequest.reset();
+    machine.stats.finishTick(machine.id);
 }
 
 bool usableSite(SiteSession live) noexcept {
@@ -77,11 +125,12 @@ bool usableSite(SiteSession live) noexcept {
         for (auto& entry : runtime.machines) {
             auto& machine = entry.second;
             expireRequest(machine);
-            auto& rocks = machine.rocks;
-            rocks.candidate.reset();
-            rocks.replyCanBeCandidate = false;
-            if (rocks.rockReply && rocks.rockReply->outcome == CrusherRockOutcome::Candidate)
-                rocks.rockReply.reset();
+            for (auto& work : machine.rocks) {
+                work.candidate.reset();
+                work.replyCanBeCandidate = false;
+                if (work.rockReply && work.rockReply->outcome == CrusherRockOutcome::Candidate)
+                    work.rockReply.reset();
+            }
         }
     }
     if (live.session != CrusherSession::SinglePlayer || !live.site) return false;
@@ -98,7 +147,7 @@ CrusherSession session(void* L) noexcept {
     if (!L) return CrusherSession::NotReady;
     const auto live = GetSiteSession(game, L);
     if (usableSite(live)) {
-        if (const auto* machine = observeVm(L); machine && machine->step != Step::Unseen) {
+        if (const auto* machine = findVm(L); machine && machine->step != Step::Unseen) {
             runtime.callVm = L;
             return CrusherSession::SinglePlayer;
         }
@@ -128,14 +177,11 @@ std::optional<CrusherId> name(CrusherVec3, CrusherId previous) noexcept {
     const auto call = currentCall();
     auto* machine = call.vm ? findVm(call.vm) : nullptr;
     if (!machine) return {};
-    const auto step = machine->step;
-    // An empty binding identity retires the prior VM even at a recycled address.
-    if (!previous) *machine = {};
-    else expireRequest(*machine);
-    if (step != Step::Serviced) return {};
-    if (previous) {
-        if (machine->id != previous) return {};
-    } else {
+    if (machine->step != Step::Serviced || (previous && machine->id != previous)) {
+        expireRequest(*machine);
+        return {};
+    }
+    if (!machine->id) {
         const auto id = nextId.fetch_add(1, std::memory_order_relaxed);
         if (id > std::numeric_limits<CrusherId>::max()) return {};
         machine->id = static_cast<CrusherId>(id);
@@ -160,10 +206,10 @@ std::optional<MaterialId> material(std::string_view name) noexcept {
 std::optional<CrusherRock> ask(CrusherId id, const CrusherAsk& request) noexcept {
     const auto call = currentCall();
     auto* machine = machineFor(call, id);
-    if (!machine || !machine->opened) return {};
-    auto& work = machine->rocks;
+    if (!machine || !machine->opened || request.lane >= machine->rocks.size()) return {};
+    auto& work = machine->rocks[request.lane];
     auto reply = std::exchange(work.rockReply, {});
-    const bool eat = request.eat && work.candidate == request.eat;
+    const bool eat = request.eat && work.candidate == request.eat && request.eat != request.exclude;
     const auto tick = siteTick(call.site);
     if (!work.rockRequest || work.rockRequest->tick != tick || (eat && !work.rockRequest->ask.eat)) {
         work.rockRequest = PendingRock{request, tick};
@@ -182,21 +228,30 @@ std::optional<CrusherMaterial> grains(CrusherId id, const CrusherGrains& request
     const auto call = currentCall();
     auto* machine = machineFor(call, id);
     if (!machine || !machine->opened) return {};
-    return collectGrains(call.site, request);
+    auto sample = collectGrains(call.site, request);
+    if (sample && settings().processingStats) {
+        machine->stats.loose += sample->volume;
+        machine->stats.active = true;
+    }
+    return sample;
 }
 
 std::optional<CrusherBeltResult> belt(CrusherId id, const CrusherBelt& request) noexcept {
     const auto call = currentCall();
     auto* machine = machineFor(call, id);
-    if (!machine || !machine->opened) return {};
-    if (!machine->belt) machine->belt.reset(new (std::nothrow) BeltQueue);
-    if (!machine->belt) return {};
+    if (!machine || !machine->opened || request.line >= machine->belts.size() || request.mode > 2) return {};
+    auto& queue = machine->belts[request.line];
+    if (!queue) queue.reset(new (std::nothrow) BeltQueue);
+    if (!queue) return {};
     auto offer = request;
-    if (offer.material && offer.volume > 0 && !validGrainMaterial(call.site, *offer.material)) {
+    // The internal feed carries raw rock IDs and does not place loose grains.
+    if (offer.mode != 0 && offer.material && offer.volume > 0 && !validGrainMaterial(call.site, *offer.material)) {
         offer.material.reset();
         offer.volume = 0;
     }
-    return machine->belt->step(offer, call.site, spawnGrain);
+    const auto result = queue->step(offer, call.site, spawnGrain);
+    if (settings().processingStats) machine->stats.recordBelt(offer, result);
+    return result;
 }
 
 void ownMaterial(CrusherMaterial& material, std::string& storage) noexcept {
@@ -208,12 +263,23 @@ void ownMaterial(CrusherMaterial& material, std::string& storage) noexcept {
     material.name = {};
 }
 
-void serviceRock(RockWork& work, void* site) noexcept {
+void serviceRock(RockWork& work, const RockWork& other, ProcessingStats& stats,
+                 void* site, std::uint32_t tick) noexcept {
     const auto request = std::exchange(work.rockRequest, {});
-    if (!request || work.rockReply || request->tick != siteTick(site)) return;
-    work.rockReply = processRockRequest(game, site, request->ask);
+    if (!request || work.rockReply || request->tick != tick) return;
+    // The other jaw can have a Lua candidate, an unread post-step result, and a queued eat.
+    const auto otherReply = other.rockReply && other.replyCanBeCandidate
+        ? std::optional{other.rockReply->body} : std::nullopt;
+    const auto otherEat = other.rockRequest && other.rockRequest->tick == tick
+        ? other.rockRequest->ask.eat : std::nullopt;
+    work.rockReply = processRockRequest(game, site, request->ask, {other.candidate, otherReply, otherEat});
     work.replyCanBeCandidate = work.rockReply && work.rockReply->outcome != CrusherRockOutcome::Consumed;
-    if (work.rockReply) ownMaterial(work.rockReply->material, work.rockName);
+    if (!work.rockReply) return;
+    if (work.rockReply->outcome == CrusherRockOutcome::Consumed && settings().processingStats) {
+        stats.rock += work.rockReply->material.volume;
+        stats.active = true;
+    }
+    ownMaterial(work.rockReply->material, work.rockName);
 }
 
 } // namespace
@@ -224,15 +290,21 @@ const CrusherBackend& gameBackend() noexcept {
 }
 
 void serviceCrusherBackend(void* site, void* L) noexcept {
+    if (!L) return;
     if (runtime.callVm == L) runtime.callVm = nullptr;
-    auto* machine = L ? findVm(L) : nullptr;
-    if (!machine) return;
-    if (!site || reinterpret_cast<std::uintptr_t>(site) != runtime.siteKey || !game) {
-        expireRequest(*machine);
+    if (!game || !usableSite({CrusherSession::SinglePlayer, site})) {
+        if (auto* machine = findVm(L)) expireRequest(*machine);
         return;
     }
-    if (machine->step == Step::Refreshed && machine->opened) serviceRock(machine->rocks, site);
-    else machine->rocks.rockRequest.reset();
+    // The first verified post-step can precede any call from the newly registered script.
+    auto* machine = observeVm(L);
+    if (!machine) return;
+    if (machine->step == Step::Refreshed && machine->opened) {
+        const auto tick = siteTick(site);
+        serviceRock(machine->rocks[0], machine->rocks[1], machine->stats, site, tick);
+        serviceRock(machine->rocks[1], machine->rocks[0], machine->stats, site, tick);
+    }
+    expireRequest(*machine);
     machine->step = Step::Serviced;
 }
 
@@ -240,6 +312,7 @@ void forgetCrusherVm(void* L) noexcept {
     if (!L) return;
     if (runtime.callVm == L) runtime.callVm = nullptr;
     runtime.machines.erase(L);
+    forgetCrusherBindings(L);
 }
 
 } // namespace titan

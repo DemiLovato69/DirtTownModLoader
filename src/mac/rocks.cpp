@@ -1,5 +1,6 @@
 #include "rocks.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
@@ -95,7 +96,8 @@ static_assert(cross({0, 1, 0}, {0, 0, 1}).x == 1);
 } // namespace
 
 std::optional<CrusherRock> processRockRequest(const std::uint8_t* gameBase, void* site,
-                                             const CrusherAsk& request) noexcept {
+                                             const CrusherAsk& request,
+                                             const std::array<std::optional<BodyId>, 3>& otherJaw) noexcept {
     if (!gameBase || !site || !std::isfinite(request.breakThreshold) || request.breakThreshold <= 0)
         return {};
     const auto& hopper = request.hopper;
@@ -127,7 +129,8 @@ std::optional<CrusherRock> processRockRequest(const std::uint8_t* gameBase, void
     for (std::size_t i = 0; i < rocks.count; ++i) {
         const auto* rock = rocks.data + i * kRockSize;
         const auto body = read<BodyId>(rock);
-        if (body == std::numeric_limits<BodyId>::max() || body == excluded) continue;
+        if (body == std::numeric_limits<BodyId>::max() || body == excluded || request.exclude == body ||
+            std::find(otherJaw.begin(), otherJaw.end(), body) != otherJaw.end()) continue;
         const auto volume = read<double>(rock + 0x20);
         const auto material = read<MaterialId>(rock + 0x2c);
         if (!(volume > 0 && volume < 1000) || material >= materials.count) continue;

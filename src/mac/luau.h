@@ -19,11 +19,8 @@ bool smokeLuau();
 inline constexpr std::size_t luauSandboxCall = 0x2C8D8C;
 inline constexpr std::size_t luauSandbox = 0x10F20CC;
 
-// Call on the simulation thread after the machine's step returns, with its live
-// script thread (not the root VM). True only with Titan's bindings and thread cleanup.
-bool registerTitanStep(void* machine, void* L);
-
-// Return the current idle Titan step thread, or null for any other machine or phase.
-void* liveTitanStep(const void* machine) noexcept;
+// Call only from the verified single-player post-step callback. Register the
+// idle machine scripts and return the bound step VM for backend service.
+void* registerCrusherScripts(void* machine);
 
 } // namespace titan

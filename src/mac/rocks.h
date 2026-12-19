@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 #include "crusher.h"
 
 namespace titan {
@@ -9,6 +11,7 @@ namespace titan {
 // gameBase must be the loaded header of the UUID-checked 25c710534b58 arm64 image.
 // Copy the material name before the site can unload. A null result maps to no Lua values.
 std::optional<CrusherRock> processRockRequest(const std::uint8_t* gameBase, void* site,
-                                             const CrusherAsk& request) noexcept;
+                                             const CrusherAsk& request,
+                                             const std::array<std::optional<BodyId>, 3>& otherJaw = {}) noexcept;
 
 } // namespace titan

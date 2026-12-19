@@ -3,6 +3,8 @@ import argparse, hashlib, os, platform, shutil, subprocess, tempfile
 from pathlib import Path
 
 SHA256 = "d0f3514eacdf82b1f18f396dafa2279f676096b360fa759e8c6e7d7367d93a00"
+STEP_SHA256 = "640b353489305f82938a8b758f35d25c8bb57a34cbe63e336583a9453f5b178f"
+TUNING = "Titan: Workshop step tuning smoke passed"
 READY = "Titan: ready for Dirt Town 25c710534b58"
 CALLBACKS = "Titan: ARM64 callbacks installed"
 VERSION = "Dirt Town 0.2.0 (25c710534b58)"
@@ -32,7 +34,21 @@ with tempfile.TemporaryDirectory(prefix="dirt-town-mac-") as tmp:
     home = root / "home"
     home.mkdir()
     env = {k: v for k, v in os.environ.items() if not k.startswith("DYLD_")}
+    workshop = root / "workshop"
+    workshop.mkdir()
+    source = os.environ.get("DIRT_TOWN_WORKSHOP")
+    if source:
+        for name in ("3858541653/xr_step.luau", "3857457528/step.luau", "3857457528/render.luau"):
+            installed = Path(source) / name
+            if installed.is_file():
+                destination = workshop / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(installed, destination)
+    step = workshop / "3858541653/xr_step.luau"
+    recognized = step.is_file() and hashlib.sha256(step.read_bytes()).hexdigest() == STEP_SHA256
     env.update(HOME=str(home), CFFIXED_USER_HOME=str(home),
+               DIRT_TOWN_WORKSHOP=str(workshop),
+               DIRT_TOWN_CRUSHER_CONFIG=str(root / "mac_crushers.toml"),
                DYLD_INSERT_LIBRARIES=str(root / dylib.name))
 
     def run(name):
@@ -60,7 +76,10 @@ with tempfile.TemporaryDirectory(prefix="dirt-town-mac-") as tmp:
     check("Dirt Town", result, READY)
     check("Dirt Town", result, "Titan: embedded Luau VM passed")
     check("Dirt Town", result, CALLBACKS)
+    if recognized:
+        check("Dirt Town", result, TUNING)
     shutil.copy2(staged, root / "Unrecognized")
     rejected = run("Unrecognized")
     check("Unrecognized", rejected, "Titan: unsupported executable; bootstrap disabled", (READY, CALLBACKS))
     print(READY)
+    print(TUNING if recognized else "Titan: Workshop step tuning not checked (missing or unrecognized source)")

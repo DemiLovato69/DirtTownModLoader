@@ -4,7 +4,13 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <variant>
 
 #include "../../sdk/modloader.h"
 
@@ -12,10 +18,72 @@ namespace titan {
 extern MLLuau lua;
 
 namespace {
-constexpr int nilType = 0, numberType = 3, stringType = 5;
-constexpr int machineState = ML_LUA_GLOBALSINDEX - 1; // First Luau closure upvalue.
+constexpr int nilType = 0, booleanType = 1, numberType = 3, stringType = 5;
+constexpr double secondLane = 4294967296.0;
+// shortcut: stock queue snapshots fit in 64 KiB; revisit if scripts can hold larger queues.
+constexpr std::size_t maxStash = 64 * 1024;
 const CrusherBackend* backend = nullptr;
 const char* unavailableReason = nullptr;
+
+using StoreValue = std::variant<std::monostate, bool, double>;
+
+struct TrackedScratch {
+    CrusherId uid = 0;
+    bool singlePlayer = false;
+    std::string stash;
+    StoreValue state;
+    StoreValue left;
+};
+
+struct Binding {
+    CrusherKind kind;
+    void* machine;
+    std::shared_ptr<TrackedScratch> scratch;
+    CrusherId backendId = 0;
+    unsigned opened = 0;
+    bool refreshed = false;
+    CrusherVec3 position{};
+
+    CrusherId uid() const { return scratch ? scratch->uid : backendId; }
+    bool render() const { return kind == CrusherKind::TrackedRender; }
+};
+
+std::mutex bindingsMutex;
+std::unordered_map<void*, Binding> bindings;
+std::uint64_t nextTrackedUid = 1;
+
+Binding* binding(void* L) {
+    const std::lock_guard lock(bindingsMutex);
+    const auto found = bindings.find(L);
+    // The game serializes callbacks, registration and teardown for the same child VM.
+    // Other children can run concurrently; their insertions don't invalidate this entry.
+    return found == bindings.end() ? nullptr : &found->second;
+}
+
+bool attachBinding(void* L, CrusherKind kind, void* machine) {
+    const std::lock_guard lock(bindingsMutex);
+    try {
+        std::shared_ptr<TrackedScratch> scratch;
+        if (kind != CrusherKind::Titan) {
+            if (machine) {
+                for (const auto& entry : bindings) {
+                    const auto& other = entry.second;
+                    if (other.machine != machine || !other.scratch) continue;
+                    if (other.kind == kind) return false;
+                    scratch = other.scratch;
+                }
+            }
+            if (!scratch) {
+                if (nextTrackedUid > std::numeric_limits<CrusherId>::max()) return false;
+                scratch = std::make_shared<TrackedScratch>();
+                scratch->uid = static_cast<CrusherId>(nextTrackedUid++);
+            }
+        }
+        return bindings.try_emplace(L, Binding{kind, machine, scratch}).second;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}
 
 template<std::size_t N>
 bool readNumbers(void* L, double (&args)[N]) {
@@ -29,10 +97,10 @@ bool readNumbers(void* L, double (&args)[N]) {
     return true;
 }
 
-std::optional<std::string_view> readString(void* L) {
-    if (lua.gettop(L) != 1 || lua.type(L, 1) != stringType) return std::nullopt;
+std::optional<std::string_view> readString(void* L, int index) {
+    if (lua.type(L, index) != stringType) return std::nullopt;
     std::size_t size;
-    const char* text = lua.checklstring(L, 1, &size);
+    const char* text = lua.checklstring(L, index, &size);
     return std::string_view(text, size);
 }
 
@@ -52,28 +120,49 @@ bool validBounds(const CrusherBox& box) {
     return box.min.x < box.max.x && box.min.y < box.max.y && box.min.z < box.max.z;
 }
 
-CrusherId vmId(void* L, const char* key) {
-    const int top = lua.gettop(L);
-    lua.getfield(L, machineState, key);
-    const auto id = lua.type(L, -1) == numberType ? static_cast<CrusherId>(lua.checknumber(L, -1)) : 0;
-    lua.settop(L, top);
-    return id;
+CrusherSession sessionFor(void* L, Binding& vm) {
+    if (vm.render()) {
+        const std::lock_guard lock(bindingsMutex);
+        // Render has no live simulation context and must never enter the script's multiplayer branches.
+        return vm.scratch->singlePlayer ? CrusherSession::SinglePlayer : CrusherSession::NotReady;
+    }
+
+    const auto state = backend->session(L);
+    if (state != CrusherSession::SinglePlayer) {
+        vm.refreshed = false;
+        if (vm.scratch) {
+            const std::lock_guard lock(bindingsMutex);
+            vm.scratch->singlePlayer = false;
+            return CrusherSession::NotReady;
+        }
+    }
+    return state;
 }
 
-void setVmId(void* L, const char* key, CrusherId id) {
-    lua.pushnumber(L, id);
-    lua.setfield(L, machineState, key);
+bool refreshName(Binding& vm) {
+    const auto id = backend->name(vm.position, vm.backendId);
+    vm.refreshed = id && *id && (!vm.backendId || *id == vm.backendId);
+    if (vm.refreshed) vm.backendId = *id;
+    return vm.refreshed;
 }
 
-bool singlePlayer(void* L) {
-    if (backend->session(L) == CrusherSession::SinglePlayer) return true;
-    setVmId(L, "refreshed", 0);
-    return false;
+bool checkedSlot(const Binding& vm, double arg, unsigned lane = 0) {
+    return (vm.opened & (1u << lane)) && arg == vm.uid() + lane * secondLane;
 }
 
-CrusherId checkedSlot(void* L, double arg) {
-    const CrusherId slot = vmId(L, "slot");
-    return slot != 0 && arg == slot && singlePlayer(L) && vmId(L, "refreshed") == slot ? slot : 0;
+bool worldSlot(void* L, Binding& vm, double arg, unsigned lane = 0) {
+    return !vm.render() && checkedSlot(vm, arg, lane) &&
+        sessionFor(L, vm) == CrusherSession::SinglePlayer && vm.refreshed;
+}
+
+std::optional<std::string_view> afterUid(std::string_view text, std::string_view prefix, CrusherId uid) {
+    if (!uid || !text.starts_with(prefix)) return {};
+    text.remove_prefix(prefix.size());
+    char number[std::numeric_limits<CrusherId>::digits10 + 1];
+    const auto end = std::to_chars(number, number + sizeof(number), uid).ptr;
+    const std::string_view digits(number, end - number);
+    if (!text.starts_with(digits)) return {};
+    return text.substr(digits.size());
 }
 
 void pushMaterial(void* L, const CrusherMaterial& material, bool preserveUnnamed = false) {
@@ -86,9 +175,24 @@ void pushMaterial(void* L, const CrusherMaterial& material, bool preserveUnnamed
 
 int session(void* L) {
     if (lua.gettop(L) != 0) return 0;
-    // Titan starts each step with session(), even when it will skip name().
-    setVmId(L, "refreshed", 0);
-    switch (backend->session(L)) {
+    auto* vm = binding(L);
+    if (!vm) return 0;
+    if (vm->render()) {
+        // The render script polls sound only for a non-nil status. Always keep it on its local branch.
+        lua.pushnumber(L, 0);
+        return 1;
+    }
+    // Step starts with session(), even when it will skip name().
+    vm->refreshed = false;
+    auto state = sessionFor(L, *vm);
+    if (state == CrusherSession::SinglePlayer && vm->scratch && vm->opened) {
+        // Stock Tracked keeps its Lua slot after open; a failed refresh has to stop it in whose().
+        const bool ready = refreshName(*vm);
+        const std::lock_guard lock(bindingsMutex);
+        vm->scratch->singlePlayer = ready;
+        if (!ready) state = CrusherSession::NotReady;
+    }
+    switch (state) {
     case CrusherSession::SinglePlayer: lua.pushnumber(L, 0); return 1;
     case CrusherSession::Multiplayer: lua.pushnumber(L, 1); return 1;
     case CrusherSession::NotReady: return 0;
@@ -97,40 +201,57 @@ int session(void* L) {
 }
 
 int name(void* L) {
-    setVmId(L, "refreshed", 0);
+    auto* vm = binding(L);
+    if (!vm) return 0;
     double args[5];
-    if (!readNumbers(L, args) || !singlePlayer(L)) return 0;
-    const CrusherId previous = vmId(L, "uid");
-    if (args[4] != 0 && args[4] != previous) return 0;
-    const auto id = backend->name(vec(args, 1), previous);
-    if (!id || *id == 0 || (previous != 0 && *id != previous)) return 0;
-    setVmId(L, "uid", *id);
-    setVmId(L, "refreshed", *id);
-    lua.pushnumber(L, *id);
+    if (!readNumbers(L, args) || (args[4] != 0 && args[4] != vm->uid())) {
+        vm->refreshed = false;
+        if (vm->kind == CrusherKind::Tracked) {
+            const std::lock_guard lock(bindingsMutex);
+            vm->scratch->singlePlayer = false;
+        }
+        return 0;
+    }
+    if (!vm->render()) {
+        vm->position = vec(args, 1);
+        // An opened Tracked VM already refreshed in session(); cache the new position for next tick.
+        if (!vm->scratch || !vm->opened) {
+            vm->refreshed = false;
+            if (sessionFor(L, *vm) == CrusherSession::SinglePlayer) refreshName(*vm);
+        }
+    }
+    if (!vm->scratch && !vm->refreshed) return 0;
+    lua.pushnumber(L, vm->uid());
     return 1;
 }
 
 int open(void* L) {
-    const auto text = readString(L);
-    if (!text) return 0;
-    const CrusherId id = vmId(L, "uid");
-    constexpr std::string_view prefix = "titan_xr_";
-    if (id == 0 || !text->starts_with(prefix)) return 0;
-    char number[std::numeric_limits<CrusherId>::digits10 + 1];
-    const auto end = std::to_chars(number, number + sizeof(number), id).ptr;
-    if (text->substr(prefix.size()) != std::string_view(number, end - number) ||
-        !singlePlayer(L) || vmId(L, "refreshed") != id) return 0;
-    if (vmId(L, "slot") == 0) {
-        if (!backend->open(id)) return 0;
-        setVmId(L, "slot", id);
+    if (lua.gettop(L) != 1) return 0;
+    const auto text = readString(L, 1);
+    auto* vm = binding(L);
+    if (!text || !vm) return 0;
+    const auto suffix = afterUid(*text, vm->scratch ? "crusher_" : "titan_xr_", vm->uid());
+    if (!suffix || (!suffix->empty() && (!vm->scratch || *suffix != "+")) ||
+        sessionFor(L, *vm) != CrusherSession::SinglePlayer) return 0;
+    if (!vm->render() && (!vm->refreshed || (!vm->opened && !backend->open(vm->backendId)))) return 0;
+    const unsigned lane = suffix->empty() ? 0 : 1;
+    vm->opened |= 1u << lane;
+    if (vm->kind == CrusherKind::Tracked) {
+        const std::lock_guard lock(bindingsMutex);
+        vm->scratch->singlePlayer = true;
     }
-    lua.pushnumber(L, id);
+    lua.pushnumber(L, vm->uid() + lane * secondLane);
     return 1;
 }
 
 int material(void* L) {
-    const auto text = readString(L);
-    if (!text || (*text != "gravel" && *text != "quartz_gravel") || !singlePlayer(L)) return 0;
+    if (lua.gettop(L) != 1) return 0;
+    const auto text = readString(L, 1);
+    auto* vm = binding(L);
+    if (!text || !vm || vm->render() ||
+        (*text != "gravel" && *text != "quartz_gravel" && !(vm->scratch && *text == "dirt")) ||
+        (vm->scratch && !vm->refreshed) ||
+        sessionFor(L, *vm) != CrusherSession::SinglePlayer) return 0;
     const auto id = backend->material(*text);
     if (!id) return 0;
     lua.pushnumber(L, *id);
@@ -139,11 +260,14 @@ int material(void* L) {
 
 int ask(void* L) {
     double a[20];
-    if (!readNumbers(L, a) || (a[17] != -1 && !isId(a[17])) || a[18] <= 0 || a[19] != -1) return 0;
-    const CrusherAsk request{hopper(a), a[17] == -1 ? std::nullopt : std::optional{static_cast<BodyId>(a[17])}, a[18]};
-    const CrusherId slot = checkedSlot(L, a[1]);
-    if (!slot || !validBounds(request.hopper.bounds)) return 0;
-    const auto rock = backend->ask(slot, request);
+    if (!readNumbers(L, a) || (a[17] != -1 && !isId(a[17])) || a[18] <= 0) return 0;
+    auto* vm = binding(L);
+    if (!vm || (a[19] != -1 && (!vm->scratch || !isId(a[19])))) return 0;
+    const unsigned lane = vm->scratch && a[1] > secondLane ? 1 : 0;
+    const CrusherAsk request{hopper(a), a[17] == -1 ? std::nullopt : std::optional{static_cast<BodyId>(a[17])},
+                             a[18], lane, a[19] == -1 ? std::nullopt : std::optional{static_cast<BodyId>(a[19])}};
+    if (!validBounds(request.hopper.bounds) || !worldSlot(L, *vm, a[1], lane)) return 0;
+    const auto rock = backend->ask(vm->backendId, request);
     if (!rock) return 0;
     lua.pushnumber(L, rock->body);
     pushMaterial(L, rock->material);
@@ -153,13 +277,14 @@ int ask(void* L) {
 
 int grains(void* L) {
     double a[25];
-    if (!readNumbers(L, a) || !isId(a[23]) || a[23] < 1 || a[23] > 8 ||
+    if (!readNumbers(L, a) || !isId(a[23]) || a[23] < 1 || a[23] > 64 ||
         a[18] >= a[20] || a[19] >= a[21] || a[22] >= a[17]) return 0;
+    auto* vm = binding(L);
+    if (!vm) return 0;
     const CrusherGrains request{hopper(a), a[17], a[18], a[19], a[20], a[21], a[22], a[24],
                                 static_cast<unsigned>(a[23])};
-    const CrusherId slot = checkedSlot(L, a[1]);
-    if (!slot || !validBounds(request.throat.bounds)) return 0;
-    const auto sample = backend->grains(slot, request);
+    if (!validBounds(request.throat.bounds) || !worldSlot(L, *vm, a[1])) return 0;
+    const auto sample = backend->grains(vm->backendId, request);
     if (!sample) return 0;
     pushMaterial(L, *sample, true);
     return 3;
@@ -167,21 +292,110 @@ int grains(void* L) {
 
 int belt(void* L) {
     double a[23];
-    if (!readNumbers(L, a) || a[2] != 0 || a[12] <= 0 || a[13] < 0 || a[14] < 0 || a[15] != 1 ||
+    if (!readNumbers(L, a) || a[12] <= 0 || a[13] < 0 || a[14] < 0 ||
         (a[16] != -1 && !isId(a[16])) || a[17] < 0 || a[17] > 1 || (a[16] == -1 && a[17] != 0) ||
         a[18] < 0 || a[19] < a[18]) return 0;
+    auto* vm = binding(L);
+    if (!vm) return 0;
+    const bool main = a[2] == 0 && a[15] == 1;
+    const bool side = a[2] == 1 && (a[15] == 1 || a[15] == 2);
+    const bool feed = a[2] == 2 && a[15] == 0;
+    if ((!main && !(vm->scratch && (side || feed))) || !worldSlot(L, *vm, a[1])) return 0;
     const CrusherBelt request{vec(a, 3), vec(a, 6), vec(a, 9), vec(a, 20), a[12], a[13], a[14],
                               a[16] == -1 ? std::nullopt : std::optional{static_cast<MaterialId>(a[16])},
-                              a[17], a[18], a[19]};
-    const CrusherId slot = checkedSlot(L, a[1]);
-    if (!slot) return 0;
-    const auto result = backend->belt(slot, request);
+                              a[17], a[18], a[19], static_cast<unsigned>(a[2]), static_cast<unsigned>(a[15])};
+    const auto result = backend->belt(vm->backendId, request);
     if (!result) return 0;
     lua.pushnumber(L, result->accepted);
     lua.pushnumber(L, result->secondary);
     lua.pushnumber(L, result->waiting);
     lua.pushnumber(L, result->poured);
     return 4;
+}
+
+int stash(void* L) {
+    const int top = lua.gettop(L);
+    if ((top != 1 && top != 2) || lua.type(L, 1) != numberType) return 0;
+    auto* vm = binding(L);
+    if (!vm || !vm->scratch || !checkedSlot(*vm, lua.checknumber(L, 1))) return 0;
+    if (top == 2) {
+        if (vm->render()) return 0;
+        const auto note = readString(L, 2);
+        if (!note || note->size() > maxStash || !vm->refreshed ||
+            sessionFor(L, *vm) != CrusherSession::SinglePlayer) return 0;
+        const std::lock_guard lock(bindingsMutex);
+        try {
+            vm->scratch->stash.assign(*note);
+        } catch (const std::bad_alloc&) {
+            // Keep the last complete snapshot if the new one cannot be stored.
+        }
+        return 0;
+    }
+    if (!vm->render() && sessionFor(L, *vm) != CrusherSession::SinglePlayer) return 0;
+    // Luau can longjmp on allocation: copy under the lock, then push with the lock released.
+    char note[maxStash];
+    std::size_t size;
+    {
+        const std::lock_guard lock(bindingsMutex);
+        // A cached render slot treats nil ~= "" as busy even when processing has stopped.
+        size = !vm->render() || vm->scratch->singlePlayer ? vm->scratch->stash.size() : 0;
+        std::memcpy(note, vm->scratch->stash.data(), size);
+    }
+    lua.pushlstring(L, note, size);
+    return 1;
+}
+
+std::optional<bool> storeKey(void* L, const Binding& vm) {
+    const auto space = readString(L, 1);
+    const auto key = readString(L, 2);
+    if (!space || *space != "tracked_crusher" || !key) return {};
+    const auto suffix = afterUid(*key, "crusher_", vm.uid());
+    if (!suffix || (!suffix->empty() && *suffix != "/left")) return {};
+    return !suffix->empty();
+}
+
+int storeGet(void* L) {
+    if (lua.gettop(L) != 2) return 0;
+    auto* vm = binding(L);
+    if (!vm || !vm->scratch) return 0;
+    const auto left = storeKey(L, *vm);
+    if (!left || (!vm->render() && sessionFor(L, *vm) != CrusherSession::SinglePlayer)) return 0;
+    StoreValue value;
+    {
+        const std::lock_guard lock(bindingsMutex);
+        if (!vm->render() || vm->scratch->singlePlayer) value = *left ? vm->scratch->left : vm->scratch->state;
+    }
+    if (const auto* number = std::get_if<double>(&value)) lua.pushnumber(L, *number);
+    else if (const auto* flag = std::get_if<bool>(&value)) lua.pushboolean(L, *flag);
+    else lua.pushnil(L);
+    return 1;
+}
+
+int storeSet(void* L) {
+    if (lua.gettop(L) != 3) return 0;
+    auto* vm = binding(L);
+    if (!vm || !vm->scratch) return 0;
+    const auto left = storeKey(L, *vm);
+    if (!left) return 0;
+    const int type = lua.type(L, 3);
+    // The stock render script clears only the obsolete multiplayer handoff flag.
+    if (vm->render() && (!*left || type != nilType)) return 0;
+    StoreValue value;
+    if (type == booleanType) value = lua.toboolean(L, 3) != 0;
+    else if (type == numberType && !*left) {
+        const double bites = lua.checknumber(L, 3);
+        if (!std::isfinite(bites) || bites < 0 || std::trunc(bites) != bites) return 0;
+        value = bites;
+    } else if (type != nilType) return 0;
+    if (sessionFor(L, *vm) != CrusherSession::SinglePlayer) return 0;
+    const std::lock_guard lock(bindingsMutex);
+    (*left ? vm->scratch->left : vm->scratch->state) = value;
+    return 0;
+}
+
+void setFunction(void* L, const char* key, int (*callback)(void*)) {
+    lua.pushcclosurek(L, callback, key, 0, nullptr);
+    lua.setfield(L, -2, key);
 }
 } // namespace
 
@@ -190,7 +404,22 @@ void installCrusherBackend(const CrusherBackend* implementation, const char* rea
     unavailableReason = reason;
 }
 
-void registerCrusher(void* L) {
+void forgetCrusherBindings(void* L) noexcept {
+    const std::lock_guard lock(bindingsMutex);
+    const auto found = bindings.find(L);
+    if (found == bindings.end()) return;
+    auto& vm = found->second;
+    if (vm.kind == CrusherKind::Tracked) {
+        auto& scratch = *vm.scratch;
+        scratch.singlePlayer = false;
+        // Only a surviving render child of this machine can keep the queue snapshot alive.
+        scratch.state = {};
+        scratch.left = {};
+    }
+    bindings.erase(found);
+}
+
+void registerCrusher(void* L, CrusherKind kind, void* machine) {
     if (!backend) {
         std::fprintf(stderr, "Titan: crusher unavailable: %s\n", unavailableReason ? unavailableReason : "no backend installed");
         return;
@@ -201,25 +430,31 @@ void registerCrusher(void* L) {
         return;
     }
 
+    const bool tracked = kind != CrusherKind::Titan;
+    if (tracked && (!lua.pushboolean || !lua.toboolean)) return;
     const int top = lua.gettop(L);
     lua.getfield(L, ML_LUA_GLOBALSINDEX, "crusher_rocks");
-    const bool existing = lua.type(L, -1) != nilType;
+    if (tracked) lua.getfield(L, ML_LUA_GLOBALSINDEX, "store");
+    const bool existing = lua.type(L, top + 1) != nilType || (tracked && lua.type(L, top + 2) != nilType);
     lua.settop(L, top);
-    if (existing) return;
+    if (existing || !attachBinding(L, kind, machine)) return;
 
-    lua.createtable(L, 0, 3);
-    lua.createtable(L, 0, 7);
-    const struct { const char* key; int (*callback)(void*); } functions[] = {
-        {"session", session}, {"name", name}, {"open", open}, {"material", material},
-        {"ask", ask}, {"grains", grains}, {"belt", belt},
-    };
-    for (const auto& fn : functions) {
-        lua.pushvalue(L, top + 1);
-        lua.pushcclosurek(L, fn.callback, fn.key, 1, nullptr);
-        lua.setfield(L, -2, fn.key);
+    lua.createtable(L, 0, tracked ? 8 : 7);
+    setFunction(L, "session", session);
+    setFunction(L, "name", name);
+    setFunction(L, "open", open);
+    setFunction(L, "material", material);
+    setFunction(L, "ask", ask);
+    setFunction(L, "grains", grains);
+    setFunction(L, "belt", belt);
+    if (tracked) {
+        setFunction(L, "stash", stash);
+        lua.createtable(L, 0, 2);
+        setFunction(L, "get", storeGet);
+        setFunction(L, "set", storeSet);
+        lua.setfield(L, ML_LUA_GLOBALSINDEX, "store");
     }
     lua.setfield(L, ML_LUA_GLOBALSINDEX, "crusher_rocks");
-    lua.settop(L, top);
 }
 
 } // namespace titan

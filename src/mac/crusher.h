@@ -6,7 +6,7 @@
 
 namespace titan {
 
-using CrusherId = std::uint32_t; // Nonzero, unique among live Titan step VMs.
+using CrusherId = std::uint32_t; // Nonzero backend identity.
 using BodyId = std::uint32_t;
 using MaterialId = std::uint32_t;
 
@@ -21,6 +21,8 @@ struct CrusherAsk {
     CrusherHopper hopper;
     std::optional<BodyId> eat;
     double breakThreshold;
+    unsigned lane = 0;
+    std::optional<BodyId> exclude = {};
 };
 
 struct CrusherGrains {
@@ -35,6 +37,7 @@ struct CrusherBelt {
     double halfWidth, speed, dt;
     std::optional<MaterialId> material;
     double volume, feedStart, feedEnd;
+    unsigned line = 0, mode = 1;
 };
 
 struct CrusherMaterial {
@@ -57,6 +60,7 @@ struct CrusherBeltResult {
     double secondary; // Second return value of crusher_rocks.belt; Titan ignores it.
     unsigned waiting;
     double poured;
+    unsigned attempts = 0, rejected = 0;
 };
 
 struct CrusherBackend {
@@ -73,7 +77,12 @@ struct CrusherBackend {
 // Configure once before VM setup. The backend and any reason text must outlive the VMs.
 // The backend owns site lifetime and must revalidate live bodies and current session before world writes.
 void installCrusherBackend(const CrusherBackend* backend, const char* unavailableReason = nullptr);
-// Call on each Titan step VM before globals are frozen.
-void registerCrusher(void* L);
+enum class CrusherKind { Titan, Tracked, TrackedRender };
+
+// Call on a freshly prepared VM before the library tables are frozen. Paired Tracked
+// children use the same live machine pointer and are retired before it can be reused.
+void registerCrusher(void* L, CrusherKind kind = CrusherKind::Titan, void* machine = nullptr);
+// Run on the child's owning thread, outside any callback of that child.
+void forgetCrusherBindings(void* L) noexcept;
 
 } // namespace titan
