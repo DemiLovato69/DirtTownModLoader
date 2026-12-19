@@ -1,0 +1,24 @@
+CXX = clang++
+CXXFLAGS = -std=c++20 -arch arm64 -fvisibility=hidden -Wall -Wextra -O2
+SOURCES = $(wildcard src/mac/*.cpp)
+TARGET = build/mac/titan.dylib
+
+.PHONY: all check run
+all: $(TARGET)
+
+$(TARGET): $(SOURCES) $(wildcard src/mac/*.h) sdk/modloader.h Makefile.mac
+	mkdir -p build/mac
+	$(CXX) $(CXXFLAGS) -dynamiclib $(SOURCES) -o $@
+
+ifeq ($(strip $(GAME)),)
+check:
+	@echo 'Set GAME to the Dirt Town game directory, e.g. make -f Makefile.mac check GAME="/path/to/game"' >&2; exit 1
+else
+check: $(TARGET)
+	$(CXX) $(CXXFLAGS) tests/mac/belt.cpp src/mac/belt.cpp -o build/mac/belt_test
+	build/mac/belt_test
+	python3 tests/mac_start.py --game "$(GAME)"
+endif
+
+run: check
+	cd "$(GAME)" && SteamAppId=5275590 SteamGameId=5275590 DYLD_INSERT_LIBRARIES="$(CURDIR)/$(TARGET)" "./Dirt Town"

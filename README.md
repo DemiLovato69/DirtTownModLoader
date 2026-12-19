@@ -24,7 +24,29 @@ Read [installation and rollback](INSTALL.txt) before upgrading. The first launch
 
 Unpack the **SDK ZIP** in a work folder. [Choose a format](docs/README.md), try an example, then ship only your own mod. Leave the DLL and player settings out of your release. SDK API v5 is unchanged.
 
-## Building the loader from source
+## Apple Silicon: Titan XR-1000 development build
+
+The source checkout includes an experimental macOS target for [Workshop item 3858541653](https://steamcommunity.com/sharedfiles/filedetails/?id=3858541653), Titan XR-1000 v2, on Dirt Town `25c710534b58` (Steam 27366926). It implements the part of Volsa's `crusher_rocks` interface used by Titan in single player. It does not load Windows DLLs or provide the general extended Luau API.
+
+With Xcode Command Line Tools and Python 3, run from the checkout:
+
+```sh
+make -f Makefile.mac check GAME="/path/to/steamapps/common/Dirt Town"
+```
+
+This builds `build/mac/titan.dylib`, tests the conveyor and checks startup with a temporary copy of the game and `--version`. It does not install the library or open a site. The [controller tests](tests/mac/README.md) run the installed Titan script against simulated inputs. These checks do not establish live gameplay compatibility.
+
+For a gameplay test, start Steam, enable the Workshop item and quit Dirt Town. Launch from the checkout:
+
+```sh
+make -f Makefile.mac run GAME="/path/to/steamapps/common/Dirt Town"
+```
+
+Use a disposable single-player site. Order the Titan and look for `Titan: registered loader and crusher_rocks for XR-1000 step VM` in the terminal. This confirms the script received the bindings. The startup message alone only confirms the library loaded. A game update or a change to the compiled Workshop script can disable registration.
+
+Park, start the engine, press **K**, and feed one small rock. Check that the rock disappears once and gravel comes off the raised conveyor. Press **K** again to drain. Test loose dirt separately. Empty the machine before saving or returning it; material in transit isn't saved. Quit and launch normally from Steam to run without the library.
+
+## Building the Windows loader from source
 
 Use the repository checkout, Visual Studio with Desktop development with C++ (x64) and Python 3.11+. From the repository root run
 
