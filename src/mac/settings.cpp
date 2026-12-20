@@ -45,7 +45,7 @@ Settings load() noexcept {
     std::FILE* file = std::fopen(path, "rb");
     if (!file) return result;
 
-    enum class Section { None, Titan, Tracked, Diagnostics } section = Section::None;
+    enum class Section { None, Titan, Tracked, Gmm, Diagnostics } section = Section::None;
     char buffer[1024];
     unsigned line = 0;
     for (;;) {
@@ -67,6 +67,7 @@ Settings load() noexcept {
             if (text.front() == '[') {
                 section = text == "[titan_xr]" ? Section::Titan :
                     text == "[tracked_crusher]" ? Section::Tracked :
+                    text == "[gmm_mega_crusher]" ? Section::Gmm :
                     text == "[diagnostics]" ? Section::Diagnostics : Section::None;
                 if (section != Section::None) continue;
             } else {
@@ -83,6 +84,9 @@ Settings load() noexcept {
                 else if (section == Section::Tracked && key == "processing_speed") { target = &result.trackedSpeed; max = 2; }
                 else if (section == Section::Tracked && key == "rock_yield") { target = &result.trackedYield; min = 1; }
                 else if (section == Section::Tracked && key == "enabled") flag = &result.trackedEnabled;
+                else if (section == Section::Gmm && key == "processing_speed") { target = &result.gmmSpeed; max = 2; }
+                else if (section == Section::Gmm && key == "rock_yield") { target = &result.gmmYield; min = 1; }
+                else if (section == Section::Gmm && key == "enabled") flag = &result.gmmEnabled;
                 else if (section == Section::Diagnostics && key == "processing_stats") flag = &result.processingStats;
                 double parsed;
                 if (target && number(value, parsed) && parsed >= min && parsed <= max) {

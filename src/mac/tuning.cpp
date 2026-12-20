@@ -25,18 +25,30 @@ struct Controller {
 
 const Controller* controller(CrusherKind kind) {
     static constexpr Controller titan = {
-        "/3858541653/xr_step.luau", 8777, "640b353489305f82938a8b758f35d25c8bb57a34cbe63e336583a9453f5b178f", "step"
+        "3858541653/xr_step.luau", 8777, "640b353489305f82938a8b758f35d25c8bb57a34cbe63e336583a9453f5b178f", "step"
     };
     static constexpr Controller tracked = {
-        "/3857457528/step.luau", 21944, "a301b9eb8cd308875c7a709b6529a6ae45c1acfa3baa188039d3f1fa4e7f64f1", "step"
+        "3857457528/step.luau", 21944, "a301b9eb8cd308875c7a709b6529a6ae45c1acfa3baa188039d3f1fa4e7f64f1", "step"
     };
-    static constexpr Controller render = {
-        "/3857457528/render.luau", 25379, "aaedfaf20270d4e56013554fdc81b20ce91762671b3906b6e37568c5c98f6aed", "render"
+    static constexpr Controller trackedRender = {
+        "3857457528/render.luau", 25379, "aaedfaf20270d4e56013554fdc81b20ce91762671b3906b6e37568c5c98f6aed", "render"
+    };
+    static constexpr Controller gmm = {
+        "3858491964/step.luau", 22545, "ad12f8110a8d97445e7a6f5123e567b15157267efbe45664ad1c7a9f30a91c1d", "step"
+    };
+    static constexpr Controller gmmRender = {
+        "3858491964/render.luau", 24543, "4cc641fd0fac8103a9afd81b5a01a71dbf082befd7aedac91976d781471f956c", "render"
+    };
+    static constexpr Controller titanV7 = {
+        "3859130812/xr_step.luau", 10708, "6f68e5d720099b57a39391693d328e2119c4b2146484da75b52d63b0bcb0378a", "step"
     };
     switch (kind) {
     case CrusherKind::Titan: return &titan;
     case CrusherKind::Tracked: return &tracked;
-    case CrusherKind::TrackedRender: return &render;
+    case CrusherKind::TrackedRender: return &trackedRender;
+    case CrusherKind::Gmm: return &gmm;
+    case CrusherKind::GmmRender: return &gmmRender;
+    case CrusherKind::TitanV7: return &titanV7;
     }
     return nullptr;
 }
@@ -66,7 +78,7 @@ std::string literal(double n) {
     return std::string(buffer, result.ptr);
 }
 
-bool tuneTitan(std::string& text, const Settings& config) {
+bool tuneTitan(std::string& text, CrusherKind kind, const Settings& config) {
     const auto speed = literal(config.titanSpeed);
     const auto belt = literal(config.titanConveyor);
     const auto yield = literal(config.titanYield);
@@ -94,14 +106,32 @@ bool tuneTitan(std::string& text, const Settings& config) {
         replace(text, "if item.volume<=EPS then table.remove(raw,1) end",
             "if item.volume<=EPS then\n        table.remove(raw,1)\n        return dt-amount/rate\n    end") &&
         replace(text, "        process(dt)",
-            "        local remaining=dt\n        while remaining and remaining>0 do remaining=process(remaining) end");
+            "        local remaining=dt\n        while remaining and remaining>0 do remaining=process(remaining) end") &&
+        // The replacement must never drive the replicated switch, even if a peer ID is available.
+        (kind != CrusherKind::TitanV7 || replace(text,
+            "        local online, peer = crusher_rocks.session()\n"
+            "        if online == 1 then\n"
+            "            if type(peer) == \"number\" and peer >= 0 then multiplayer_switch() end\n"
+            "            return\n"
+            "        end",
+            "        if crusher_rocks.session() == 1 then return end"));
 }
 
-bool tuneTracked(std::string& text, CrusherKind kind, const Settings& config) {
-    if (config.trackedYield != 2 && !replace(text, "local SWELL = 2", "local SWELL = " + literal(config.trackedYield)))
+struct Processing {
+    double speed, yield;
+};
+
+Processing processing(CrusherKind kind, const Settings& config) {
+    if (isTitan(kind)) return {config.titanSpeed, config.titanYield};
+    if (isGmm(kind)) return {config.gmmSpeed, config.gmmYield};
+    return {config.trackedSpeed, config.trackedYield};
+}
+
+bool tuneTracked(std::string& text, CrusherKind kind, Processing profile) {
+    if (profile.yield != 2 && !replace(text, "local SWELL = 2", "local SWELL = " + literal(profile.yield)))
         return false;
-    if (config.trackedSpeed == 1) return true;
-    const auto speed = literal(config.trackedSpeed);
+    if (profile.speed == 1) return true;
+    const auto speed = literal(profile.speed);
     return replace(text, "local BLOW = 1.5", "local BLOW = 1.5 / " + speed) &&
         replace(text, "big and BLOW or 0.35", "big and BLOW or 0.35 / " + speed) &&
         replace(text, "lps = tune.pass_lps", "lps = tune.pass_lps * " + speed) &&
@@ -109,7 +139,7 @@ bool tuneTracked(std::string& text, CrusherKind kind, const Settings& config) {
         replace(text, "* tune.belt_speed, dt", "* tune.belt_speed * " + speed + ", dt") &&
         replace(text, "math.min(8, math.floor((ROOM - inside(lanes.loose)) / GRAIN_M3))",
             "math.min(64, math.ceil(dt * lanes.loose.lps * 0.001 / GRAIN_M3), math.floor((ROOM - inside(lanes.loose)) / GRAIN_M3))") &&
-        (kind != CrusherKind::TrackedRender ||
+        (!isRender(kind) ||
             replace(text, "speed * dt * tune.belt_speed *", "speed * dt * tune.belt_speed * " + speed + " *"));
 }
 
@@ -183,49 +213,64 @@ int install(void* L) {
 }
 
 bool fallback(const Controller& original, const char* reason) {
-    std::fprintf(stderr, "Titan: tuning %s: %s; using stock controller\n", original.path + 1, reason);
+    std::fprintf(stderr, "Titan: tuning %s: %s; using stock controller\n", original.path, reason);
     return false;
 }
 
-} // namespace
-
-bool tuneSource(std::string& source, CrusherKind kind, const Settings& config) {
-    const auto* original = controller(kind);
-    if (!original || !verified(source, *original)) return false;
-    const bool titan = kind == CrusherKind::Titan;
-    const auto speed = titan ? config.titanSpeed : config.trackedSpeed;
-    const auto yield = titan ? config.titanYield : config.trackedYield;
+bool tuneVerifiedSource(std::string& source, CrusherKind kind, const Settings& config) {
+    const bool titan = isTitan(kind);
+    const auto profile = processing(kind, config);
+    const auto [speed, yield] = profile;
     if (!(speed >= 0.5 && speed <= (titan ? 3 : 2) && yield >= 1 && yield <= 3) ||
         (titan && !(config.titanConveyor >= 0.5 && config.titanConveyor <= 3))) return false;
     if (!titan && speed == 1 && yield == 2) return true;
 
     auto tuned = source;
-    if (!(titan ? tuneTitan(tuned, config) : tuneTracked(tuned, kind, config))) return false;
+    if (!(titan ? tuneTitan(tuned, kind, config) : tuneTracked(tuned, kind, profile))) return false;
     source.swap(tuned);
     return true;
+}
+
+} // namespace
+
+const char* controllerPath(CrusherKind kind) {
+    const auto* original = controller(kind);
+    return original ? original->path : nullptr;
+}
+
+std::optional<std::string> loadControllerSource(CrusherKind kind) {
+    const auto* original = controller(kind);
+    const char* workshop = std::getenv("DIRT_TOWN_WORKSHOP");
+    if (!original || !workshop || !*workshop) return std::nullopt;
+    const auto path = std::string(workshop) + '/' + original->path;
+    const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"), std::fclose);
+    if (!file) return std::nullopt;
+
+    std::string source(original->size, '\0');
+    if (std::fread(source.data(), 1, source.size(), file.get()) != source.size() ||
+        std::fgetc(file.get()) != EOF || std::ferror(file.get()) || !verified(source, *original)) return std::nullopt;
+    return source;
+}
+
+bool tuneSource(std::string& source, CrusherKind kind, const Settings& config) {
+    const auto* original = controller(kind);
+    return original && verified(source, *original) && tuneVerifiedSource(source, kind, config);
 }
 
 bool applyTuning(void* L, CrusherKind kind) {
     const auto* original = controller(kind);
     if (!L || !game || !original) return false;
     const auto& config = settings();
-    if (kind != CrusherKind::Titan && config.trackedSpeed == 1 && config.trackedYield == 2) return true;
+    const auto [speed, yield] = processing(kind, config);
+    if (!isTitan(kind) && speed == 1 && yield == 2) return true;
     try {
-        const char* workshop = std::getenv("DIRT_TOWN_WORKSHOP");
-        if (!workshop || !*workshop) return fallback(*original, "DIRT_TOWN_WORKSHOP unavailable");
-        const auto path = std::string(workshop) + original->path;
-        const std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "rb"), std::fclose);
-        if (!file) return fallback(*original, "Workshop source unavailable");
-
-        std::string source(original->size, '\0');
-        if (std::fread(source.data(), 1, source.size(), file.get()) != source.size() ||
-            std::fgetc(file.get()) != EOF || std::ferror(file.get()) ||
-            !tuneSource(source, kind, config) || !prepareController(source, original->entry))
+        auto source = loadControllerSource(kind);
+        if (!source || !tuneVerifiedSource(*source, kind, config) || !prepareController(*source, original->entry))
             return fallback(*original, "Workshop source or tuning settings did not verify");
 
         std::size_t size = 0;
         const auto compile = at<char* (*)(const char*, std::size_t, void*, std::size_t*)>(0x10D7F78);
-        const std::unique_ptr<char, decltype(&std::free)> bytecode(compile(source.data(), source.size(), nullptr, &size), std::free);
+        const std::unique_ptr<char, decltype(&std::free)> bytecode(compile(source->data(), source->size(), nullptr, &size), std::free);
         if (!bytecode || !size || bytecode.get()[0] == 0) return fallback(*original, "replacement compilation failed");
 
         Installation replacement{original->entry, bytecode.get(), size};

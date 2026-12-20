@@ -10,6 +10,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <iterator>
+#include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 
 namespace titan {
@@ -21,8 +25,6 @@ namespace {
 const uint8_t* gameBase = nullptr;
 constexpr int nilType = 0, boolType = 1, numberType = 3, stringType = 5, tableType = 6, functionType = 7;
 constexpr int globals = ML_LUA_GLOBALSINDEX;
-uint8_t registrationKeys[3], storeKey;
-std::atomic_flag warnedIdentity[3]{};
 
 struct ScriptIdentity {
     std::string_view mod, machine, file;
@@ -30,7 +32,8 @@ struct ScriptIdentity {
     uint8_t sha256[CC_SHA256_DIGEST_LENGTH];
 };
 
-// Workshop 3858541653 (Titan) and 3857457528 (Tracked), Luau 0.749 default options.
+// Workshop controllers compiled with Luau 0.749 default options.
+constexpr std::string_view gmmId = "gmm_mega_rock_crusher_6x";
 constexpr ScriptIdentity scripts[] = {
     {"titan_xr", "titan_xr_crusher", "xr_step.luau", 8350,
      {0x09, 0xa6, 0x64, 0xa4, 0x86, 0x91, 0x71, 0x7c, 0x51, 0xf7, 0x9a, 0x9f, 0x8c, 0x8c, 0x52, 0xf5,
@@ -41,11 +44,27 @@ constexpr ScriptIdentity scripts[] = {
     {"tracked_crusher_mod", "tracked_crusher", "render.luau", 21181,
      {0xf8, 0xb1, 0xa3, 0xa9, 0x90, 0x02, 0xf2, 0xfa, 0x59, 0xff, 0x6d, 0x34, 0x65, 0xe7, 0xb5, 0x9e,
       0x77, 0x36, 0x72, 0x6c, 0x3d, 0xa4, 0x39, 0xd8, 0xd3, 0x29, 0xe4, 0x2a, 0xe8, 0xcd, 0x35, 0x5e}},
+    {gmmId, gmmId, "step.luau", 17380,
+     {0x23, 0x79, 0xe2, 0xec, 0x35, 0x2d, 0x64, 0x11, 0x46, 0xc1, 0x68, 0x20, 0xdc, 0x0e, 0x6b, 0xd5,
+      0x17, 0x5d, 0x00, 0xf0, 0xe2, 0xcf, 0xb0, 0x9a, 0x2a, 0x63, 0x67, 0xc1, 0x84, 0x60, 0xf0, 0x34}},
+    {gmmId, gmmId, "render.luau", 21359,
+     {0xf2, 0x7a, 0x3f, 0x59, 0x7d, 0xcf, 0x92, 0xe3, 0x89, 0x0b, 0x9c, 0xeb, 0x04, 0x15, 0x7a, 0x0f,
+      0xab, 0x62, 0x2c, 0x66, 0xb9, 0x28, 0xfb, 0xd8, 0xcc, 0x6e, 0xf9, 0xc2, 0x24, 0x19, 0x6e, 0x9f}},
+    {"titan_xr", "titan_xr_crusher", "xr_step.luau", 9684,
+     {0x7d, 0x33, 0x34, 0x84, 0xaa, 0x1a, 0x1c, 0x2a, 0xa3, 0xa2, 0xb8, 0xfc, 0x0f, 0xca, 0xe8, 0xb5,
+      0x58, 0x45, 0x11, 0x6c, 0xa8, 0x6d, 0x99, 0x20, 0x22, 0x53, 0xf9, 0x60, 0xeb, 0x34, 0x9b, 0x59}},
 };
 
 constexpr auto scriptIndex(CrusherKind kind) { return static_cast<std::size_t>(kind); }
+constexpr const ScriptIdentity& scriptFor(CrusherKind kind) { return scripts[scriptIndex(kind)]; }
 static_assert(scriptIndex(CrusherKind::Titan) == 0 && scriptIndex(CrusherKind::Tracked) == 1 &&
-              scriptIndex(CrusherKind::TrackedRender) == 2);
+              scriptIndex(CrusherKind::TrackedRender) == 2 && scriptIndex(CrusherKind::Gmm) == 3 &&
+              scriptIndex(CrusherKind::GmmRender) == 4 && scriptIndex(CrusherKind::TitanV7) == 5);
+static_assert(scriptFor(CrusherKind::Titan).mod == scriptFor(CrusherKind::TitanV7).mod &&
+              scriptFor(CrusherKind::Titan).machine == scriptFor(CrusherKind::TitanV7).machine &&
+              scriptFor(CrusherKind::Titan).file == scriptFor(CrusherKind::TitanV7).file);
+uint8_t registrationKeys[std::size(scripts)], storeKey;
+std::atomic_flag warnedIdentity[std::size(scripts)]{};
 
 void refuseIdentity(CrusherKind kind, const char* reason) noexcept {
     const auto index = scriptIndex(kind);
@@ -90,21 +109,38 @@ const uint8_t* readPointer(const uint8_t* object, std::size_t offset) noexcept {
     return value;
 }
 
-bool matchesInlineString(const uint8_t* field, std::string_view expected) noexcept {
-    return field[0x17] == expected.size() && field[expected.size()] == 0 &&
-           std::memcmp(field, expected.data(), expected.size()) == 0;
+const uint8_t* exactStringData(const uint8_t* field, std::size_t expectedSize) noexcept {
+    // This image uses libc++'s alternate string layout (see the luau_load call at +0x2C7D98).
+    if (!field) return nullptr;
+    const uint8_t tag = field[0x17];
+    if (!(tag & 0x80)) return tag < 0x17 && tag == expectedSize && !field[tag] ? field : nullptr;
+
+    std::size_t size, capacity;
+    std::memcpy(&size, field + 8, sizeof(size));
+    std::memcpy(&capacity, field + 16, sizeof(capacity));
+    constexpr std::size_t longFlag = std::size_t{1} << 63;
+    if (size != expectedSize || size >= (capacity & ~longFlag)) return nullptr;
+    const auto* data = readPointer(field, 0);
+    return data && !data[size] ? data : nullptr;
+}
+
+bool matchesString(const uint8_t* field, std::string_view expected) noexcept {
+    const auto* data = exactStringData(field, expected.size());
+    return data && std::memcmp(data, expected.data(), expected.size()) == 0;
 }
 
 bool matchesBytecode(const uint8_t* bytecodeString, const ScriptIdentity& script) {
-    // The script context stores the compiled string later passed to luau_load (+0x2C7D98).
-    if (!bytecodeString || !(bytecodeString[0x17] & 0x80)) return false;
-    std::size_t size;
-    std::memcpy(&size, bytecodeString + 8, sizeof(size));
-    if (size != script.bytecodeSize) return false;
-    const auto* data = readPointer(bytecodeString, 0);
+    const auto* data = exactStringData(bytecodeString, script.bytecodeSize);
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
-    return data && CC_SHA256(data, static_cast<CC_LONG>(size), digest) &&
+    return data && CC_SHA256(data, static_cast<CC_LONG>(script.bytecodeSize), digest) &&
            std::memcmp(digest, script.sha256, sizeof(digest)) == 0;
+}
+
+std::optional<CrusherKind> bytecodeKind(const uint8_t* bytecode, CrusherKind kind) {
+    if (matchesBytecode(bytecode, scriptFor(kind))) return kind;
+    if (kind == CrusherKind::Titan && matchesBytecode(bytecode, scriptFor(CrusherKind::TitanV7)))
+        return CrusherKind::TitanV7;
+    return std::nullopt;
 }
 
 struct CrusherScript {
@@ -114,8 +150,8 @@ struct CrusherScript {
 };
 
 CrusherScript scriptContext(const uint8_t* machine, CrusherKind kind) noexcept {
-    const auto& script = scripts[scriptIndex(kind)];
-    const bool render = kind == CrusherKind::TrackedRender;
+    const auto& script = scriptFor(kind);
+    const bool render = isRender(kind);
     const auto* context = readPointer(machine, render ? 0x15A8 : 0x15A0);
     // Step (+0x2CAD48) and render (+0x2CB030) clear their borrowed frame and input/output pointers.
     if (!context || context[0x18] != 0 || context[0x13C] != 1 ||
@@ -124,11 +160,11 @@ CrusherScript scriptContext(const uint8_t* machine, CrusherKind kind) noexcept {
         refuseIdentity(kind, "game script role does not match the supported Workshop item");
         return {};
     }
-    if (!matchesInlineString(context + 0xC8, script.mod)) {
+    if (!matchesString(context + 0xC8, script.mod)) {
         refuseIdentity(kind, "game script mod ID does not match the supported Workshop item");
         return {};
     }
-    if (!matchesInlineString(context + 0xE0, script.file)) {
+    if (!matchesString(context + 0xE0, script.file)) {
         refuseIdentity(kind, "game script filename does not match the supported Workshop item");
         return {};
     }
@@ -199,6 +235,10 @@ int globalType(void* L, const char* key) {
 
 enum class Libraries { Vacant, Ours, Conflict };
 
+bool hasLog(CrusherKind kind) {
+    return kind == CrusherKind::Tracked || isGmm(kind);
+}
+
 bool matchesTable(void* L, int loader, int table, void* key) {
     if (lua.type(L, table) != tableType || !readonly(L, table)) return false;
     pushKey(L, key);
@@ -210,15 +250,15 @@ Libraries libraries(void* L, CrusherKind kind) {
     const int top = lua.gettop(L);
     lua.getfield(L, globals, "loader");
     lua.getfield(L, globals, "crusher_rocks");
-    const bool tracked = kind != CrusherKind::Titan;
-    if (tracked) lua.getfield(L, globals, "store");
+    const bool paired = !isTitan(kind);
+    if (paired) lua.getfield(L, globals, "store");
     const int loader = top + 1, crusher = top + 2, store = top + 3;
     Libraries result = Libraries::Conflict;
     if (lua.type(L, loader) == nilType && lua.type(L, crusher) == nilType &&
-        (!tracked || lua.type(L, store) == nilType)) result = Libraries::Vacant;
+        (!paired || lua.type(L, store) == nilType)) result = Libraries::Vacant;
     if (lua.type(L, loader) == tableType && readonly(L, loader) &&
         matchesTable(L, loader, crusher, &registrationKeys[scriptIndex(kind)]) &&
-        (!tracked || matchesTable(L, loader, store, &storeKey))) result = Libraries::Ours;
+        (!paired || matchesTable(L, loader, store, &storeKey))) result = Libraries::Ours;
     lua.settop(L, top);
     return result;
 }
@@ -241,11 +281,14 @@ bool registerLibraries(void* L, CrusherKind kind, void* machine) {
         const auto kind = registration.kind;
         const int loader = lua.gettop(L) + 1;
         lua.createtable(L, 0, 3);
-        if (kind == CrusherKind::Tracked) {
+        if (hasLog(kind)) {
+            const char* name = isGmm(kind) ? "GMM 6X" : "Tracked Crusher";
+            lua.pushlstring(L, name, std::strlen(name));
             lua.pushcclosurek(L, [](void* L) {
-                std::fprintf(stderr, "Tracked Crusher: %.512s\n", lua.checklstring(L, 1, nullptr));
+                std::fprintf(stderr, "%s: %.512s\n", lua.checklstring(L, globals - 1, nullptr),
+                             lua.checklstring(L, 1, nullptr));
                 return 0;
-            }, "log", 0, nullptr);
+            }, "log", 1, nullptr);
             lua.setfield(L, loader, "log");
         }
         registerCrusher(L, kind, registration.machine);
@@ -256,7 +299,7 @@ bool registerLibraries(void* L, CrusherKind kind, void* machine) {
         pushKey(L, &registrationKeys[scriptIndex(kind)]);
         lua.pushvalue(L, crusher);
         lua.rawset(L, loader);
-        if (kind != CrusherKind::Titan) {
+        if (!isTitan(kind)) {
             lua.getfield(L, globals, "store");
             if (lua.type(L, -1) != tableType) return 0;
             freeze(L, -1);
@@ -280,7 +323,7 @@ bool registerLibraries(void* L, CrusherKind kind, void* machine) {
             lua.setfield(L, globals, "loader");
             lua.pushnil(L);
             lua.setfield(L, globals, "crusher_rocks");
-            if (registration.kind != CrusherKind::Titan) {
+            if (!isTitan(registration.kind)) {
                 lua.pushnil(L);
                 lua.setfield(L, globals, "store");
             }
@@ -297,17 +340,25 @@ bool registerScript(const CrusherScript& live, CrusherKind kind, void* machine) 
     void* L = live.thread;
     if (!L) return false;
     const auto existing = libraries(L, kind);
-    if (existing != Libraries::Vacant) return existing == Libraries::Ours && ensureThreadCleanup(L);
+    // The frozen tables identify a previously verified child, including Titan v7.
+    if (existing != Libraries::Vacant)
+        return (existing == Libraries::Ours ||
+                (kind == CrusherKind::Titan && libraries(L, CrusherKind::TitanV7) == Libraries::Ours)) &&
+               ensureThreadCleanup(L);
 
-    const auto& script = scripts[scriptIndex(kind)];
-    if (!matchesBytecode(readPointer(live.context, 0xF8), script)) {
+    const auto verified = bytecodeKind(readPointer(live.context, 0xF8), kind);
+    if (!verified) {
         refuseIdentity(kind, "game script bytecode does not match the supported Workshop item");
         return false;
     }
+    kind = *verified;
     if (!sandboxThread(live.root, L) || !ensureThreadCleanup(L) || !registerLibraries(L, kind, machine)) return false;
     // Tuning defers initialization to the next stock callback, when machine APIs have a live frame.
-    if (kind != CrusherKind::TrackedRender || settings().trackedSpeed != 1) applyTuning(L, kind);
-    std::fprintf(stderr, "Titan: registered libraries for %s/%s\n", script.mod.data(), script.file.data());
+    if (!isRender(kind) || (isGmm(kind) ? settings().gmmSpeed : settings().trackedSpeed) != 1)
+        applyTuning(L, kind);
+    const auto& script = scriptFor(kind);
+    std::fprintf(stderr, "Titan: registered libraries for %s/%s (Workshop %s)\n",
+                 script.mod.data(), script.file.data(), controllerPath(kind));
     return true;
 }
 
@@ -325,8 +376,8 @@ bool verifyFunctions(void* L, const char* library, std::initializer_list<const c
 }
 
 bool verifyRegistration(void* L, CrusherKind kind, void* machine) {
-    const bool tracked = kind != CrusherKind::Titan;
-    const char* reserved = tracked ? "store" : "loader";
+    const bool paired = !isTitan(kind);
+    const char* reserved = paired ? "store" : "loader";
     const int top = lua.gettop(L);
     lua.pushboolean(L, 1);
     lua.setfield(L, globals, reserved);
@@ -338,9 +389,10 @@ bool verifyRegistration(void* L, CrusherKind kind, void* machine) {
         registerLibraries(L, kind, machine)) return false;
 
     if (!verifyFunctions(L, "crusher_rocks", {"session", "name", "open", "material", "ask", "grains", "belt"})) return false;
-    if (!tracked) return globalType(L, "store") == nilType;
+    if (!paired) return globalType(L, "store") == nilType &&
+                        libraries(L, kind == CrusherKind::Titan ? CrusherKind::TitanV7 : CrusherKind::Titan) == Libraries::Conflict;
     return verifyFunctions(L, "crusher_rocks", {"stash"}) && verifyFunctions(L, "store", {"get", "set"}) &&
-           (kind != CrusherKind::Tracked || verifyFunctions(L, "loader", {"log"}));
+           (!hasLog(kind) || verifyFunctions(L, "loader", {"log"}));
 }
 
 bool verifyVm(void* L, LuaCallback abs, LuaPcall pcall) {
@@ -404,19 +456,48 @@ bool verifyLateImport(void* L, LuaCallback abs, LuaPcall pcall) {
     return true;
 }
 
-bool verifyTitanTuning(void* L, LuaCallback probe, LuaPcall pcall) {
+enum class BytecodeSmoke { Unavailable, Verified, ModifiedAccepted };
+
+BytecodeSmoke verifyInstalledBytecode(CrusherKind kind) {
+    // Source edits can produce identical bytecode; tuning still requires the original source.
+    const auto source = loadControllerSource(kind);
+    if (!source) return BytecodeSmoke::Unavailable;
+    const auto compile = at<char* (*)(const char*, std::size_t, void*, std::size_t*)>(0x10D7F78);
+    std::size_t compiledSize = 0;
+    const std::unique_ptr<char, decltype(&std::free)> compiled(
+        compile(source->data(), source->size(), nullptr, &compiledSize), std::free);
+    if (!compiled || !compiledSize || !compiled.get()[0]) return BytecodeSmoke::Unavailable;
+
+    std::string bytecode(compiled.get(), compiledSize);
+    const auto* field = reinterpret_cast<const uint8_t*>(&bytecode);
+    const auto candidate = isTitan(kind) ? CrusherKind::Titan : kind;
+    if (bytecodeKind(field, candidate) != kind) return BytecodeSmoke::Unavailable;
+    bytecode.back() ^= 1; // Same length, so it can only be rejected by the digest check.
+    return bytecodeKind(field, candidate) ? BytecodeSmoke::ModifiedAccepted : BytecodeSmoke::Verified;
+}
+
+bool verifyIdStrings() {
+    const auto titanId = scriptFor(CrusherKind::Titan).machine;
+    const std::string longId(gmmId), nearMiss = std::string(gmmId) + 'x', inlineId(titanId);
+    const auto* longField = reinterpret_cast<const uint8_t*>(&longId);
+    const auto* inlineField = reinterpret_cast<const uint8_t*>(&inlineId);
+    return (longField[0x17] & 0x80) && matchesString(longField, gmmId) && !matchesString(longField, titanId) &&
+           !matchesString(reinterpret_cast<const uint8_t*>(&nearMiss), gmmId) &&
+           !(inlineField[0x17] & 0x80) && matchesString(inlineField, titanId) && !matchesString(inlineField, gmmId);
+}
+
+bool verifyTitanTuning(void* L, CrusherKind kind, LuaCallback probe, LuaPcall pcall) {
     const int top = lua.gettop(L);
     lua.pushcclosurek(L, probe, "stock_step_probe", 0, nullptr);
     const auto* stock = identity(L, -1);
     lua.setfield(L, globals, "step");
-    const bool tuned = applyTuning(L, CrusherKind::Titan);
-    if (lua.gettop(L) != top || libraries(L, CrusherKind::Titan) != Libraries::Ours) return false;
+    if (!applyTuning(L, kind)) return false;
+    if (lua.gettop(L) != top || libraries(L, kind) != Libraries::Ours) return false;
     lua.getfield(L, globals, "step");
     const bool function = lua.type(L, -1) == functionType;
     const auto* pending = identity(L, -1);
     lua.settop(L, top);
-    if (!function || (tuned != (pending != stock))) return false;
-    if (!tuned) return true;
+    if (!function || pending == stock) return false;
 
     // The real callback exits at "waiting for site" on this scratch VM.
     lua.createtable(L, 0, 1);
@@ -471,6 +552,7 @@ bool smokeLuau() {
         return false;
     };
     if (!gameBase || registerCrusherScripts(nullptr)) return fail("image or null-machine validation");
+    if (!verifyIdStrings()) return fail("inline or heap-backed Workshop ID matching");
     void* root = at<void* (*)()>(0x10F2294)(); // luaL_newstate
     if (!root) return fail("scratch VM allocation");
     const auto close = at<void (*)(void*)>(0x10F7524); // lua_close
@@ -501,7 +583,11 @@ bool smokeLuau() {
     int scratchMachine = 0;
     double trackedName = 0;
     const char* failure = nullptr;
-    for (const auto kind : {CrusherKind::Titan, CrusherKind::Tracked, CrusherKind::TrackedRender}) {
+    constexpr CrusherKind smokeKinds[] = {CrusherKind::Titan, CrusherKind::Tracked, CrusherKind::TrackedRender,
+                                         CrusherKind::Gmm, CrusherKind::GmmRender, CrusherKind::TitanV7};
+    double gmmName = 0;
+    bool verifiedScripts[std::size(scripts)]{};
+    for (const auto kind : smokeKinds) {
         void* L = newThread(root);
         sandbox(L);
         if (probe.child != L || ensureThreadCleanup(L)) failure = "thread callback";
@@ -511,8 +597,14 @@ bool smokeLuau() {
         else if (!verifyLateImport(L, abs, pcall)) failure = "late import";
         else if (!verifyRegistration(L, kind, &scratchMachine)) failure = "protected library registration";
         if (failure) break;
-        if (kind == CrusherKind::Titan) {
-            if (!verifyTitanTuning(L, abs, pcall)) {
+        const auto bytecode = verifyInstalledBytecode(kind);
+        if (bytecode == BytecodeSmoke::ModifiedAccepted) {
+            failure = "modified Workshop bytecode matched";
+            break;
+        }
+        verifiedScripts[scriptIndex(kind)] = bytecode == BytecodeSmoke::Verified;
+        if (isTitan(kind)) {
+            if (bytecode == BytecodeSmoke::Verified && !verifyTitanTuning(L, kind, abs, pcall)) {
                 failure = "Titan Workshop step installation or activation";
                 break;
             }
@@ -524,33 +616,46 @@ bool smokeLuau() {
         lua.getfield(L, -1, "name");
         for (int i = 0; i < 4; ++i) lua.pushnumber(L, 0);
         if (pcall(L, 4, 1, 0) != 0 || lua.type(L, -1) != numberType) {
-            failure = "Tracked name call";
+            failure = "paired crusher name call";
             break;
         }
         const double name = lua.checknumber(L, -1);
-        if (kind == CrusherKind::Tracked) trackedName = name;
-        else if (name == 0 || name != trackedName) failure = "Tracked step/render identity";
+        auto& stepName = isGmm(kind) ? gmmName : trackedName;
+        if (!isRender(kind)) stepName = name;
+        else if (name == 0 || name != stepName) failure = "crusher step/render identity";
     }
+    if (!failure && (gmmName == 0 || gmmName == trackedName)) failure = "GMM and Tracked binding isolation";
     if (!failure && (!readonly(root, globals) || globalType(root, "titan_probe") != nilType ||
         globalType(root, "loader") != nilType || globalType(root, "crusher_rocks") != nilType ||
         globalType(root, "store") != nilType)) failure = "root sandbox isolation";
     close(root);
     if (failure) return fail(failure);
-    return probe.freed == 3 || fail("thread teardown");
+    if (probe.freed != std::size(smokeKinds)) return fail("thread teardown");
+    for (const auto kind : smokeKinds) {
+        if (verifiedScripts[scriptIndex(kind)]) std::fprintf(stderr, "Titan: verified %s\n", controllerPath(kind));
+    }
+    if (verifiedScripts[scriptIndex(CrusherKind::Gmm)] && verifiedScripts[scriptIndex(CrusherKind::GmmRender)])
+        std::fprintf(stderr, "Titan: GMM Workshop scripts verified\n");
+    return true;
 }
 
 void* registerCrusherScripts(void* object) {
     const auto* machine = static_cast<const uint8_t*>(object);
     if (!gameBase || !machine || readPointer(machine, 0) != gameBase + 0x1301CA8) return nullptr;
-    const bool tracked = matchesInlineString(machine + 0x1E28, scripts[scriptIndex(CrusherKind::Tracked)].machine);
-    const auto kind = tracked ? CrusherKind::Tracked : CrusherKind::Titan;
-    const auto& script = scripts[scriptIndex(kind)];
-    if (!tracked && !matchesInlineString(machine + 0x1E28, script.machine)) return nullptr;
-    if (tracked && !settings().trackedEnabled) return nullptr;
-    const auto step = scriptContext(machine, kind);
-    if (!registerScript(step, kind, object)) return nullptr;
-    if (tracked) registerScript(scriptContext(machine, CrusherKind::TrackedRender), CrusherKind::TrackedRender, object);
-    return step.thread == scriptContext(machine, kind).thread ? step.thread : nullptr;
+    const auto* item = machine + 0x1E28;
+    for (const auto kind : {CrusherKind::Titan, CrusherKind::Tracked, CrusherKind::Gmm}) {
+        if (!matchesString(item, scriptFor(kind).machine)) continue;
+        if ((kind == CrusherKind::Tracked && !settings().trackedEnabled) ||
+            (kind == CrusherKind::Gmm && !settings().gmmEnabled)) return nullptr;
+        const auto step = scriptContext(machine, kind);
+        if (!registerScript(step, kind, object)) return nullptr;
+        if (!isTitan(kind)) {
+            const auto render = isGmm(kind) ? CrusherKind::GmmRender : CrusherKind::TrackedRender;
+            registerScript(scriptContext(machine, render), render, object);
+        }
+        return step.thread == scriptContext(machine, kind).thread ? step.thread : nullptr;
+    }
+    return nullptr;
 }
 
 } // namespace titan

@@ -77,9 +77,13 @@ struct CrusherBackend {
 // Configure once before VM setup. The backend and any reason text must outlive the VMs.
 // The backend owns site lifetime and must revalidate live bodies and current session before world writes.
 void installCrusherBackend(const CrusherBackend* backend, const char* unavailableReason = nullptr);
-enum class CrusherKind { Titan, Tracked, TrackedRender };
+enum class CrusherKind { Titan, Tracked, TrackedRender, Gmm, GmmRender, TitanV7 };
+constexpr bool isTitan(CrusherKind kind) { return kind == CrusherKind::Titan || kind == CrusherKind::TitanV7; }
+constexpr bool isRender(CrusherKind kind) { return kind == CrusherKind::TrackedRender || kind == CrusherKind::GmmRender; }
+constexpr bool isGmm(CrusherKind kind) { return kind == CrusherKind::Gmm || kind == CrusherKind::GmmRender; }
+bool isGmmCrusherVm(void* L) noexcept;
 
-// Call on a freshly prepared VM before the library tables are frozen. Paired Tracked
+// Call on a freshly prepared VM before the library tables are frozen. Paired crusher
 // children use the same live machine pointer and are retired before it can be reused.
 void registerCrusher(void* L, CrusherKind kind = CrusherKind::Titan, void* machine = nullptr);
 // Run on the child's owning thread, outside any callback of that child.

@@ -1,5 +1,11 @@
 -- Run the installed, unmodified controller against a simulated game/plugin API.
 local script = assert(arg[1] and arg[1] ~= "" and arg[1], "usage: lua tests/mac/titan_xr_contract.lua /path/to/xr_step.luau")
+local file = assert(io.open(script, "rb"))
+local source = file:read("*a")
+file:close()
+-- The native harness verifies both Workshop fingerprints before tuning.
+local v7 = #source == 10708 and source:find("4.156201,-2.736,-6.236", 1, true)
+assert(v7 or #source == 8777 and source:find("4.45,-2.736,-6.236", 1, true), "unrecognized Titan controller")
 
 local function same(actual, expected, where)
     assert(type(actual) == type(expected), where .. ": type mismatch")
@@ -38,13 +44,18 @@ local function setup()
         running = function() return true end,
         forward_speed = function() return state.speed end,
         toast = function(message) state.toasts[#state.toasts + 1] = message end,
+        joint = function(name) assert(name == "xr_run_state"); return 0 end,
+        ram = function(name)
+            assert(name == "xr_state_ram")
+            return {ask = function(_, value) record("ram", value) end}
+        end,
         body = function(name)
             assert(name == "frame" or name == "discharge", "unexpected body: " .. tostring(name))
             return name == "frame" and frame or discharge
         end,
     }
     local plugin = {}
-    function plugin.session(...) record("session", ...); return state.online end
+    function plugin.session(...) record("session", ...); return state.online, state.peer end
     function plugin.name(...) record("name", ...); return 123 end
     function plugin.open(...) record("open", ...); return 7 end
     function plugin.material(name)
@@ -67,7 +78,7 @@ local function setup()
     local probe = assert(load("return _G, os, io, package, require, load, dofile, debug", "environment probe", "t", env))
     local exposed = table.pack(probe())
     for i = 1, exposed.n do assert(exposed[i] == nil, "host global exposed to controller") end
-    local chunk, err = loadfile(script, "t", env)
+    local chunk, err = load(source, "@" .. script, "t", env)
     assert(chunk, "cannot load controller (pass its path as the first argument): " .. tostring(err))
     chunk()
     function state:step(dt, expected)
@@ -79,7 +90,9 @@ local function setup()
 end
 
 local function common(first)
-    local result = {call("session"), call("name", 10, 20, 30, first and 0 or 123)}
+    local result = {call("session")}
+    if v7 then result[#result + 1] = call("session") end
+    result[#result + 1] = call("name", 10, 20, 30, first and 0 or 123)
     if first then
         result[#result + 1] = call("open", "titan_xr_123")
         result[#result + 1] = call("material", "gravel")
@@ -92,11 +105,11 @@ local function processing(first, eat, threshold, grains, id, volume, speed, dt)
     local result = common(first)
     if eat then
         result[#result + 1] = call("ask", 7, 10, 20, 30, 0, 1, 0, 0, 0, 1,
-            -2.676, 2.30, -6.164, 2.676, 5.32, -0.34, eat, threshold, -1)
+            -2.676, 2.30, -6.164, 2.676, v7 and 5.0152 or 5.32, -0.34, eat, threshold, -1)
     end
     if grains then
         result[#result + 1] = call("grains", 7, 10, 20, 30, 0, 1, 0, 0, 0, 1,
-            -0.96, 2.16, -5.40, 0.96, 2.86, -1.00, 4.45, -2.736, -6.236,
+            -0.96, 2.16, -5.40, 0.96, 2.86, -1.00, v7 and 4.156201 or 4.45, -2.736, -6.236,
             2.736, -0.27, 2.95, 8, -5.39)
     end
     result[#result + 1] = call("belt", 7, 0, 10.3, 21.4, 33.3, 13.05, 21.4, 40.8,
@@ -110,11 +123,19 @@ do
     local s = setup()
     s.online, s.pressed = 1, true
     s:step(1, {call("session")})
-    same(s.toasts, {"XR: processing available in single-player only",
-        "XR: processing available in single-player only"}, "multiplayer notices")
+    if v7 then
+        same(s.toasts, {}, "multiplayer notices without a peer")
+        s.peer = 0
+        s:step(1, {call("session"), call("ram", 1)})
+        same(s.toasts, {"XR multiplayer: K starts/stops; wait for belt to drain",
+            "XR multiplayer: starting"}, "multiplayer notices with a peer")
+    else
+        same(s.toasts, {"XR: processing available in single-player only",
+            "XR: processing available in single-player only"}, "multiplayer notices")
+    end
 end
 
--- Switching online while running also stops processing and does not auto-restart.
+-- Switching online while running stops all processing until single-player returns.
 do
     local s = setup()
     s.pressed = true
@@ -122,7 +143,7 @@ do
     s.pressed, s.online = false, 1
     s:step(1, {call("session")})
     s.online = 0
-    s:step(1, processing(false, nil, nil, false, -1, 0, 3.7, 1))
+    s:step(1, processing(false, v7 and -1 or nil, v7 and 1e9 or nil, v7, -1, 0, 3.7, 1))
 end
 
 -- Loose soil passes through unchanged; a consumed solid rock becomes twice its

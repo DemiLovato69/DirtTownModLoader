@@ -27,8 +27,7 @@ const char* unavailableReason = nullptr;
 
 using StoreValue = std::variant<std::monostate, bool, double>;
 
-struct TrackedScratch {
-    CrusherId uid = 0;
+struct CrusherScratch {
     bool singlePlayer = false;
     std::string stash;
     StoreValue state;
@@ -38,19 +37,22 @@ struct TrackedScratch {
 struct Binding {
     CrusherKind kind;
     void* machine;
-    std::shared_ptr<TrackedScratch> scratch;
+    CrusherId slotId;
+    std::shared_ptr<CrusherScratch> scratch;
     CrusherId backendId = 0;
+    std::optional<MaterialId> gmmGravel = {};
     unsigned opened = 0;
     bool refreshed = false;
     CrusherVec3 position{};
 
-    CrusherId uid() const { return scratch ? scratch->uid : backendId; }
-    bool render() const { return kind == CrusherKind::TrackedRender; }
+    CrusherId uid() const { return scratch || backendId ? slotId : 0; }
+    bool render() const { return isRender(kind); }
 };
 
 std::mutex bindingsMutex;
 std::unordered_map<void*, Binding> bindings;
-std::uint64_t nextTrackedUid = 1;
+// All profiles share the Lua slot namespace, independently of backend identities.
+std::uint64_t nextSlotId = 1;
 
 Binding* binding(void* L) {
     const std::lock_guard lock(bindingsMutex);
@@ -63,33 +65,35 @@ Binding* binding(void* L) {
 bool attachBinding(void* L, CrusherKind kind, void* machine) {
     const std::lock_guard lock(bindingsMutex);
     try {
-        std::shared_ptr<TrackedScratch> scratch;
-        if (kind != CrusherKind::Titan) {
+        std::shared_ptr<CrusherScratch> scratch;
+        CrusherId slotId = 0;
+        if (!isTitan(kind)) {
             if (machine) {
                 for (const auto& entry : bindings) {
                     const auto& other = entry.second;
-                    if (other.machine != machine || !other.scratch) continue;
+                    if (other.machine != machine || !other.scratch || isGmm(other.kind) != isGmm(kind)) continue;
                     if (other.kind == kind) return false;
                     scratch = other.scratch;
+                    slotId = other.slotId;
                 }
             }
-            if (!scratch) {
-                if (nextTrackedUid > std::numeric_limits<CrusherId>::max()) return false;
-                scratch = std::make_shared<TrackedScratch>();
-                scratch->uid = static_cast<CrusherId>(nextTrackedUid++);
-            }
+            if (!scratch) scratch = std::make_shared<CrusherScratch>();
         }
-        return bindings.try_emplace(L, Binding{kind, machine, scratch}).second;
+        if (!slotId) {
+            if (nextSlotId > std::numeric_limits<CrusherId>::max()) return false;
+            slotId = static_cast<CrusherId>(nextSlotId++);
+        }
+        return bindings.try_emplace(L, Binding{kind, machine, slotId, scratch}).second;
     } catch (const std::bad_alloc&) {
         return false;
     }
 }
 
 template<std::size_t N>
-bool readNumbers(void* L, double (&args)[N]) {
+bool readNumbers(void* L, double (&args)[N], int count = static_cast<int>(N - 1)) {
     // Match Lua's one-based argument positions.
-    if (lua.gettop(L) != static_cast<int>(N - 1)) return false;
-    for (int i = 1; i < static_cast<int>(N); ++i) {
+    if (count < 0 || static_cast<std::size_t>(count) >= N || lua.gettop(L) != count) return false;
+    for (int i = 1; i <= count; ++i) {
         if (lua.type(L, i) != numberType) return false;
         args[i] = lua.checknumber(L, i);
         if (!std::isfinite(args[i])) return false;
@@ -182,19 +186,28 @@ int session(void* L) {
         lua.pushnumber(L, 0);
         return 1;
     }
-    // Step starts with session(), even when it will skip name().
+    // Titan V7 polls twice before name(); neither poll starts backend work.
     vm->refreshed = false;
     auto state = sessionFor(L, *vm);
     if (state == CrusherSession::SinglePlayer && vm->scratch && vm->opened) {
-        // Stock Tracked keeps its Lua slot after open; a failed refresh has to stop it in whose().
-        const bool ready = refreshName(*vm);
+        // Tracked and GMM keep their Lua slots after open; a failed refresh must stop them in whose().
+        bool ready = refreshName(*vm);
+        if (ready && vm->kind == CrusherKind::Gmm) {
+            // GMM keeps its first gravel ID for the life of the script.
+            ready = sessionFor(L, *vm) == CrusherSession::SinglePlayer && vm->gmmGravel &&
+                backend->material("gravel") == vm->gmmGravel;
+            vm->refreshed = ready;
+        }
         const std::lock_guard lock(bindingsMutex);
         vm->scratch->singlePlayer = ready;
         if (!ready) state = CrusherSession::NotReady;
     }
     switch (state) {
     case CrusherSession::SinglePlayer: lua.pushnumber(L, 0); return 1;
-    case CrusherSession::Multiplayer: lua.pushnumber(L, 1); return 1;
+    case CrusherSession::Multiplayer:
+        // Titan V7 takes the multiplayer switch only if a numeric peer is supplied.
+        lua.pushnumber(L, 1);
+        return 1;
     case CrusherSession::NotReady: return 0;
     }
     return 0;
@@ -206,7 +219,7 @@ int name(void* L) {
     double args[5];
     if (!readNumbers(L, args) || (args[4] != 0 && args[4] != vm->uid())) {
         vm->refreshed = false;
-        if (vm->kind == CrusherKind::Tracked) {
+        if (vm->scratch && !vm->render()) {
             const std::lock_guard lock(bindingsMutex);
             vm->scratch->singlePlayer = false;
         }
@@ -214,7 +227,7 @@ int name(void* L) {
     }
     if (!vm->render()) {
         vm->position = vec(args, 1);
-        // An opened Tracked VM already refreshed in session(); cache the new position for next tick.
+        // An opened step with scratch already refreshed in session(); cache the position for next tick.
         if (!vm->scratch || !vm->opened) {
             vm->refreshed = false;
             if (sessionFor(L, *vm) == CrusherSession::SinglePlayer) refreshName(*vm);
@@ -233,10 +246,22 @@ int open(void* L) {
     const auto suffix = afterUid(*text, vm->scratch ? "crusher_" : "titan_xr_", vm->uid());
     if (!suffix || (!suffix->empty() && (!vm->scratch || *suffix != "+")) ||
         sessionFor(L, *vm) != CrusherSession::SinglePlayer) return 0;
-    if (!vm->render() && (!vm->refreshed || (!vm->opened && !backend->open(vm->backendId)))) return 0;
+    if (!vm->render()) {
+        if (!vm->refreshed) return 0;
+        if (!vm->opened) {
+            std::optional<MaterialId> gravel;
+            if (vm->kind == CrusherKind::Gmm) {
+                gravel = backend->material("gravel");
+                // The lookup consumed the backend call context; open needs its own session check.
+                if (!gravel || sessionFor(L, *vm) != CrusherSession::SinglePlayer) return 0;
+            }
+            if (!backend->open(vm->backendId)) return 0;
+            vm->gmmGravel = gravel;
+        }
+    }
     const unsigned lane = suffix->empty() ? 0 : 1;
     vm->opened |= 1u << lane;
-    if (vm->kind == CrusherKind::Tracked) {
+    if (vm->scratch && !vm->render()) {
         const std::lock_guard lock(bindingsMutex);
         vm->scratch->singlePlayer = true;
     }
@@ -248,11 +273,14 @@ int material(void* L) {
     if (lua.gettop(L) != 1) return 0;
     const auto text = readString(L, 1);
     auto* vm = binding(L);
-    if (!text || !vm || vm->render() ||
-        (*text != "gravel" && *text != "quartz_gravel" && !(vm->scratch && *text == "dirt")) ||
+    if (!text || !vm || vm->render()) return 0;
+    const bool sluicifer = isGmm(vm->kind) &&
+        (*text == "gold_paydirt" || *text == "gold_concentrate" || *text == "fine_tailings" ||
+         *text == "coarse_tailings" || *text == "oversize_rock" || *text == "gold");
+    if ((*text != "gravel" && *text != "quartz_gravel" && !(vm->scratch && *text == "dirt") && !sluicifer) ||
         (vm->scratch && !vm->refreshed) ||
         sessionFor(L, *vm) != CrusherSession::SinglePlayer) return 0;
-    const auto id = backend->material(*text);
+    const auto id = vm->kind == CrusherKind::Gmm && *text == "gravel" ? vm->gmmGravel : backend->material(*text);
     if (!id) return 0;
     lua.pushnumber(L, *id);
     return 1;
@@ -276,12 +304,15 @@ int ask(void* L) {
 }
 
 int grains(void* L) {
-    double a[25];
-    if (!readNumbers(L, a) || !isId(a[23]) || a[23] < 1 || a[23] > 64 ||
-        a[18] >= a[20] || a[19] >= a[21] || a[22] >= a[17]) return 0;
     auto* vm = binding(L);
-    if (!vm) return 0;
-    const CrusherGrains request{hopper(a), a[17], a[18], a[19], a[20], a[21], a[22], a[24],
+    if (!vm || vm->render()) return 0;
+    const bool gmm = isGmm(vm->kind);
+    double a[25];
+    if (!readNumbers(L, a, gmm ? 23 : 24) || !isId(a[23]) || a[23] < 1 || a[23] > 64 ||
+        a[18] >= a[20] || a[19] >= a[21] || a[22] >= a[17]) return 0;
+    const auto throat = hopper(a);
+    const CrusherGrains request{throat, a[17], a[18], a[19], a[20], a[21], a[22],
+                                gmm ? throat.bounds.min.z : a[24],
                                 static_cast<unsigned>(a[23])};
     if (!validBounds(request.throat.bounds) || !worldSlot(L, *vm, a[1])) return 0;
     const auto sample = backend->grains(vm->backendId, request);
@@ -399,6 +430,11 @@ void setFunction(void* L, const char* key, int (*callback)(void*)) {
 }
 } // namespace
 
+bool isGmmCrusherVm(void* L) noexcept {
+    const auto* vm = binding(L);
+    return vm && isGmm(vm->kind);
+}
+
 void installCrusherBackend(const CrusherBackend* implementation, const char* reason) {
     backend = implementation;
     unavailableReason = reason;
@@ -409,7 +445,7 @@ void forgetCrusherBindings(void* L) noexcept {
     const auto found = bindings.find(L);
     if (found == bindings.end()) return;
     auto& vm = found->second;
-    if (vm.kind == CrusherKind::Tracked) {
+    if (vm.scratch && !vm.render()) {
         auto& scratch = *vm.scratch;
         scratch.singlePlayer = false;
         // Only a surviving render child of this machine can keep the queue snapshot alive.
@@ -430,16 +466,16 @@ void registerCrusher(void* L, CrusherKind kind, void* machine) {
         return;
     }
 
-    const bool tracked = kind != CrusherKind::Titan;
-    if (tracked && (!lua.pushboolean || !lua.toboolean)) return;
+    const bool hasStore = !isTitan(kind);
+    if (hasStore && (!lua.pushboolean || !lua.toboolean)) return;
     const int top = lua.gettop(L);
     lua.getfield(L, ML_LUA_GLOBALSINDEX, "crusher_rocks");
-    if (tracked) lua.getfield(L, ML_LUA_GLOBALSINDEX, "store");
-    const bool existing = lua.type(L, top + 1) != nilType || (tracked && lua.type(L, top + 2) != nilType);
+    if (hasStore) lua.getfield(L, ML_LUA_GLOBALSINDEX, "store");
+    const bool existing = lua.type(L, top + 1) != nilType || (hasStore && lua.type(L, top + 2) != nilType);
     lua.settop(L, top);
     if (existing || !attachBinding(L, kind, machine)) return;
 
-    lua.createtable(L, 0, tracked ? 8 : 7);
+    lua.createtable(L, 0, hasStore ? 8 : 7);
     setFunction(L, "session", session);
     setFunction(L, "name", name);
     setFunction(L, "open", open);
@@ -447,7 +483,7 @@ void registerCrusher(void* L, CrusherKind kind, void* machine) {
     setFunction(L, "ask", ask);
     setFunction(L, "grains", grains);
     setFunction(L, "belt", belt);
-    if (tracked) {
+    if (hasStore) {
         setFunction(L, "stash", stash);
         lua.createtable(L, 0, 2);
         setFunction(L, "get", storeGet);

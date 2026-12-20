@@ -12,8 +12,10 @@ int main() {
     assert(value.titanSpeed == before.titanSpeed && value.titanConveyor == before.titanConveyor &&
            value.titanYield == before.titanYield && value.trackedSpeed == before.trackedSpeed &&
            value.trackedYield == before.trackedYield && value.trackedEnabled == before.trackedEnabled &&
+           value.gmmSpeed == before.gmmSpeed && value.gmmYield == before.gmmYield &&
+           value.gmmEnabled == before.gmmEnabled &&
            value.processingStats == before.processingStats);
-    std::printf("%.6g %.6g %.6g %.6g %.6g %d %d\n", value.titanSpeed,
+    std::printf("%.6g %.6g %.6g %.6g %.6g %d %.6g %.6g %d %d\n", value.titanSpeed,
                 value.titanConveyor, value.titanYield, value.trackedSpeed, value.trackedYield,
-                value.trackedEnabled, value.processingStats);
+                value.trackedEnabled, value.gmmSpeed, value.gmmYield, value.gmmEnabled, value.processingStats);
 }

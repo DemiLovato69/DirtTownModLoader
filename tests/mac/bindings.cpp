@@ -30,12 +30,21 @@ static bool rockAlive = true, soilAvailable = true;
 static int candidates, consumed, soilSpawned, gravelSpawned, harvested, validations, worldCalls;
 static int spawnRefusals = 8, refusedSpawns;
 static constexpr MaterialId soil = 3, gravel = 4, quartz = 5, roadmix = 6;
+static bool gravelAvailable = true;
+static unsigned gravelLookups;
 static std::vector<bool> rocks;
 static double rockVolume = .05;
 static unsigned exclusions, jawConsumes, looseStock, looseTaken, foldedDrops;
 static bool sawOtherJawCandidate;
-static bool tracked, blocked;
+static bool tracked, gmm, titanV7, blocked;
+static constexpr MaterialId paydirt = 7;
+static MaterialId looseMaterial = roadmix;
+static unsigned paydirtSpawned;
 static std::array<unsigned, 2> mainOut, sideOut; // gravel, dirt
+
+static bool at(CrusherVec3 p, double x, double y, double z) {
+    return p.x == x && p.y == y && p.z == z;
+}
 
 // Replace only native world access; crusher, backend, belt, and Luau are real.
 namespace titan {
@@ -54,6 +63,13 @@ std::optional<CrusherRock> processRockRequest(const std::uint8_t* base, void* s,
                                               const std::array<std::optional<BodyId>, 3>& otherJaw) noexcept {
     CHECK(base == game && s == site && phase == Service && mode == CrusherSession::SinglePlayer);
     ++worldCalls;
+    if (gmm) {
+        CHECK(at(r.hopper.bounds.min, -2.7, .2, -4.95));
+        CHECK(at(r.hopper.bounds.max, 2.7, 3.849651, -.45));
+    } else if (titanV7) {
+        CHECK(at(r.hopper.bounds.min, -2.676, 2.3, -6.164));
+        CHECK(at(r.hopper.bounds.max, 2.676, 5.0152, -.34));
+    }
     if (!rocks.empty()) {
         if (r.exclude) ++exclusions;
         if (r.lane == 1 && otherJaw[1] && !consumed) sawOtherJawCandidate = true;
@@ -84,24 +100,38 @@ std::optional<CrusherRock> processRockRequest(const std::uint8_t* base, void* s,
 std::optional<MaterialId> findGrainMaterial(const std::uint8_t* base, const void* s, std::string_view name) noexcept {
     CHECK(base == game && s == site && (phase == Script || phase == Render) && mode == CrusherSession::SinglePlayer);
     ++worldCalls;
-    if (name == "gravel") return gravel;
+    if (name == "gravel") {
+        ++gravelLookups;
+        if (gravelAvailable) return gravel;
+        return {};
+    }
     if (name == "quartz_gravel") return quartz;
     if (name == "dirt") return soil;
+    if (name == "gold_paydirt") return paydirt;
     return {};
 }
 bool validGrainMaterial(void* s, MaterialId id) noexcept {
     CHECK(s == site && phase == Script && mode == CrusherSession::SinglePlayer);
     ++worldCalls; ++validations;
-    return id == soil || id == gravel || id == quartz || id == roadmix;
+    return id == soil || id == gravel || id == quartz || id == roadmix || id == paydirt;
 }
 std::optional<CrusherMaterial> collectGrains(void* s, const CrusherGrains& r) noexcept {
     CHECK(s == site && phase == Script && mode == CrusherSession::SinglePlayer && r.count > 0 && r.count <= 64);
     ++worldCalls; ++harvested;
+    if (gmm) {
+        CHECK(at(r.throat.position, 10, 20, 30) && at(r.throat.up, 0, 1, 0) && at(r.throat.forward, 0, 0, 1));
+        CHECK(at(r.throat.bounds.min, -.55, .06, -2.1) && at(r.throat.bounds.max, .55, .5, -.75));
+        CHECK(r.rimHeight == 2.649651 && r.rimMinX == -2.8 && r.rimMinZ == -4.95 && r.rimMaxX == 2.8 && r.rimMaxZ == -.45);
+        CHECK(r.low == 1.25 && r.mouth == r.throat.bounds.min.z && r.count <= 8);
+    } else if (titanV7) {
+        CHECK(r.rimHeight == 4.156201 && r.mouth == -5.39);
+    }
     if (looseStock) {
         const auto grains = std::min(looseStock, r.count);
         looseStock -= grains;
         looseTaken += grains;
-        return CrusherMaterial{tracked ? "roadmix" : "dirt", tracked ? roadmix : soil, grains * BeltGrainVolume};
+        if (!tracked) return CrusherMaterial{"dirt", soil, grains * BeltGrainVolume};
+        return CrusherMaterial{looseMaterial == paydirt ? "gold_paydirt" : "roadmix", looseMaterial, grains * BeltGrainVolume};
     }
     if (!soilAvailable) return {};
     soilAvailable = false;
@@ -116,6 +146,11 @@ bool spawnGrain(void* s, CrusherVec3 p, CrusherVec3 v, MaterialId id) noexcept {
         if (spawnRefusals) --spawnRefusals;
         ++refusedSpawns;
         return false;
+    }
+    if (id == paydirt) {
+        CHECK(gmm && p.z > 36 && v.z > 0);
+        ++paydirtSpawned;
+        return true;
     }
     if (tracked) {
         CHECK(id == soil || id == gravel);
@@ -213,26 +248,27 @@ static lua_State* newScript(lua_State* root) {
 
 static void machineFixture(lua_State* L) {
     run(L, R"(
-        local body, ram, voice, part = {}, {}, {}, {}
+        local body, ram, voice = {}, {}, {}
+        angles={}
         function body:position() return {x=10,y=20,z=30} end
         function body:right() return {x=-1,y=0,z=0} end
         function body:up() return {x=0,y=1,z=0} end
         function body:forward() return {x=0,y=0,z=1} end
-        function ram:ask() end
+        function ram:ask(v) ram_request=v end
         function ram:float() end
         function voice:load(v) drive_load=v end
         function voice:hit(v) last_sound=v; sounds=(sounds or 0)+1 end
-        function part:turn() end
         machine = {occupied=function() return not unseated end,
             pressed=function(key) assert(key=='crusher'); return pressed end,
             running=function() return not engine_off end, forward_speed=function() return 0 end,
             body=function(key)
                 assert(key=='frame' or key=='discharge' or key=='main_conveyor' or key=='side_conveyor'); return body
             end,
-            ram=function(key) assert(key=='works_ram'); return ram end,
+            ram=function(key) assert(key=='works_ram' or key=='xr_state_ram'); return ram end,
             joint=function(key) return key=='side_fold' and fold or 0 end,
             is_copy=function() return remote_copy end, drive_load=function() return 0 end,
-            joint_speed=function() return 0 end, voice=function() return voice end, part=function() return part end,
+            joint_speed=function() return 0 end, voice=function() return voice end,
+            part=function(key) return {turn=function(_, v) angles[key]=v end} end,
             toast=function(message) notice=message end}
         -- Defaults from the Workshop tracked_crusher.toml [tune] table.
         tune={crush_lps=140,pass_lps=200,belt_speed=2.6,debug_log=0}
@@ -240,16 +276,17 @@ static void machineFixture(lua_State* L) {
 }
 
 static void addLoader(lua_State* L) {
-    lua_newtable(L); lua_setglobal(L, "loader");
+    run(L, "logs={}; loader={log=function(message) table.insert(logs,message) end}", "loader fixture");
 }
 
-static int baseline(const std::string& script) {
+static int baseline(const std::string& script, CrusherKind kind) {
+    titanV7 = kind == CrusherKind::TitanV7;
     lua_State* root = newVm();
     lua_State* first = newScript(root);
     CHECK(lua_getreadonly(root, LUA_GLOBALSINDEX) && !lua_getreadonly(first, LUA_GLOBALSINDEX));
     installCrusherBackend(nullptr);
     const int top = lua_gettop(first), globals = globalCount(first);
-    registerCrusher(first);
+    registerCrusher(first, kind);
     CHECK(lua_gettop(first) == top && globalCount(first) == globals);
     run(first, "assert(loader == nil and crusher_rocks == nil)", "missing backend");
 
@@ -259,7 +296,7 @@ static int baseline(const std::string& script) {
     CHECK(worldCalls == 0);
     run(first, "assert(notice=='XR: extended Luau loader required' and loader==nil and crusher_rocks==nil)", "first tick");
     installCrusherBackend(&gameBackend());
-    registerCrusher(first);
+    registerCrusher(first, kind);
     CHECK(lua_gettop(first) == top);
     addLoader(first);
     run(first, "assert(type(loader)=='table' and type(crusher_rocks)=='table')", "late registration");
@@ -269,6 +306,7 @@ static int baseline(const std::string& script) {
     mode = CrusherSession::Multiplayer;
     tick(first, true); ticks(first, 60);
     CHECK(worldCalls == 0 && !consumed && !soilSpawned && !gravelSpawned);
+    if (titanV7) run(first, "assert(ram_request==nil)", "stock Titan has no native multiplayer peer");
     mode = CrusherSession::SinglePlayer;
     tick(first); tick(first, true); ticks(first, 600);
     CHECK(consumed == 1 && soilSpawned == 2 && gravelSpawned == 80 && validations > 0 && refusedSpawns == 8);
@@ -279,7 +317,7 @@ static int baseline(const std::string& script) {
     lua_getglobal(first, "slot"); int firstSlot = lua_tointeger(first, -1); lua_pop(first, 1);
     service(first);
     lua_State* second = newScript(root);
-    registerCrusher(second);
+    registerCrusher(second, kind);
     run(second, "assert(crusher_rocks.session()==nil)", "second bootstrap"); service(second);
     lua_pushinteger(second, firstSlot); lua_setglobal(second, "foreign");
     run(second, R"(
@@ -339,7 +377,7 @@ static int baseline(const std::string& script) {
     lua_pushnil(first); lua_setglobal(first, "loader");
     run(first, script, "recycled controller");
     tick(first);
-    registerCrusher(first); addLoader(first);
+    registerCrusher(first, kind); addLoader(first);
     rockAlive = true; candidates = 0;
     tick(first); tick(first, true); ticks(first, 600);
     const int reused = gravelSpawned - reuseBefore;
@@ -358,11 +396,13 @@ static void resetWorld() {
     exclusions = jawConsumes = looseStock = looseTaken = foldedDrops = 0;
     sawOtherJawCandidate = false;
     mainOut = sideOut = {};
+    looseMaterial = roadmix;
+    paydirtSpawned = 0;
 }
 
-static lua_State* startTitan(lua_State* root, const std::string& script, int hz) {
+static lua_State* startTitan(lua_State* root, const std::string& script, CrusherKind kind, int hz) {
     auto* L = newScript(root);
-    registerCrusher(L);
+    registerCrusher(L, kind);
     addLoader(L);
     machineFixture(L);
     run(L, script, "Titan controller");
@@ -371,13 +411,26 @@ static lua_State* startTitan(lua_State* root, const std::string& script, int hz)
     return L;
 }
 
-static void titanStoppedBlockage(const std::string& script, int hz) {
+static void titanStoppedBlockage(const std::string& script, CrusherKind kind, int hz) {
     resetWorld();
     rocks.assign(1, true);
     rockVolume = .05;
     blocked = true;
     auto* root = newVm();
-    auto* L = startTitan(root, script, hz);
+    auto* L = startTitan(root, script, kind, hz);
+    if (kind == CrusherKind::TitanV7) {
+        run(L, R"(
+            local session = crusher_rocks.session
+            crusher_rocks.session = function() return session(), 0 end
+        )", "Titan multiplayer peer fixture");
+        mode = CrusherSession::Multiplayer;
+        const int before = worldCalls;
+        tick(L, true, hz);
+        run(L, "assert(ram_request==nil)", "tuned Titan cannot drive the replicated switch");
+        CHECK(worldCalls == before);
+        mode = CrusherSession::SinglePlayer;
+        service(L);
+    }
     // One small rock is fully processed before stopping, so only the belt holds material.
     ticks(L, 4 * hz, hz);
     CHECK(consumed == 1 && refusedSpawns > 0 && gravelSpawned == 0);
@@ -401,7 +454,7 @@ static void titanStoppedBlockage(const std::string& script, int hz) {
     lua_close(root);
 }
 
-static void titanThroughput(const std::string& script, int hz, double rate, bool solid) {
+static void titanThroughput(const std::string& script, CrusherKind kind, int hz, double rate, bool solid) {
     resetWorld();
     if (solid) {
         rocks.assign(200, true);
@@ -410,7 +463,7 @@ static void titanThroughput(const std::string& script, int hz, double rate, bool
         looseStock = 100000;
     }
     auto* root = newVm();
-    auto* L = startTitan(root, script, hz);
+    auto* L = startTitan(root, script, kind, hz);
     ticks(L, 12 * hz, hz);
     const int beforeRocks = consumed;
     const int beforeGrains = solid ? gravelSpawned : soilSpawned;
@@ -443,23 +496,27 @@ static void titanThroughput(const std::string& script, int hz, double rate, bool
     lua_close(root);
 }
 
-static void expectTrackedOutput(unsigned coarse, unsigned fines) {
+static void expectSortedOutput(unsigned coarse, unsigned fines) {
     if (mainOut[1] || sideOut[0] || mainOut[0] > coarse || mainOut[0] + 1 < coarse ||
         sideOut[1] > fines || sideOut[1] + 1 < fines) {
-        std::fprintf(stderr, "Tracked output: main gravel/dirt %u/%u, side gravel/dirt %u/%u; expected %u/0 and 0/%u\n",
-            mainOut[0], mainOut[1], sideOut[0], sideOut[1], coarse, fines);
+        std::fprintf(stderr, "%s output: main gravel/dirt %u/%u, side gravel/dirt %u/%u; expected %u/0 and 0/%u\n",
+            gmm ? "GMM" : "Tracked", mainOut[0], mainOut[1], sideOut[0], sideOut[1], coarse, fines);
         std::exit(1);
     }
 }
 
-static void trackedContract(const char* stepPath, const char* renderPath) {
+static void pairedContract(const std::string& step, const std::string& render, CrusherKind kind,
+                           int hz, const std::string* trackedStep = nullptr,
+                           const std::string* titanV7Step = nullptr) {
     resetWorld();
     tracked = true;
+    gmm = isGmm(kind);
+    titanV7 = false;
+    const auto renderKind = gmm ? CrusherKind::GmmRender : CrusherKind::TrackedRender;
+    const double stopSound = gmm ? 0.1 : 0.02;
     rocks.assign(2, true);
     rockVolume = .05;
     looseStock = 100;
-    const auto step = readSource(stepPath);
-    const auto render = readSource(renderPath);
 
     int machine, otherMachine;
     auto* root = newVm();
@@ -485,49 +542,86 @@ static void trackedContract(const char* stepPath, const char* renderPath) {
     )";
     machineFixture(L);
     machineFixture(R);
-    run(L, step, "Workshop Tracked step");
-    run(R, render, "Workshop Tracked render", true);
+    run(L, step, "Workshop paired step");
+    run(R, render, "Workshop paired render", true);
     const int beforeRegistration = worldCalls;
     ++frame;
     run(L, "step(1/60); assert(notice=='Crusher: turn on extended luau in mod_configs/mod_loader.ini')",
         "first Tracked step without loader");
-    tick(R, false, 60, true);
+    tick(R, false, hz, true);
     run(R, "assert(loader==nil and crusher_rocks==nil and store==nil and not sounds and drive_load==0)",
         "first Tracked render without loader", true);
     CHECK(worldCalls == beforeRegistration);
 
     installCrusherBackend(&gameBackend());
     addLoader(L);
-    registerCrusher(L, CrusherKind::Tracked, &machine);
+    registerCrusher(L, kind, &machine);
     run(L, observe, "Tracked step observers");
     service(L);
     const int beforeHarvest = harvested;
-    ticks(L, 120);
+    const auto lookupsBeforeMissing = gravelLookups;
+    if (gmm) {
+        gravelAvailable = false;
+        ticks(L, 2, hz);
+        tick(L, true, hz);
+        ticks(L, hz, hz);
+        CHECK(gravelLookups > lookupsBeforeMissing && harvested == beforeHarvest && candidates == 0 && consumed == 0);
+        run(L, R"(
+            assert(not uid or not store.get('tracked_crusher','crusher_'..uid))
+            assert(notice~='Crusher on, it runs on when you leave')
+        )", "GMM stays off without gravel");
+        gravelAvailable = true;
+    }
+    const auto lookupsBeforeReady = gravelLookups;
+    ticks(L, 2 * hz, hz);
+    if (gmm) CHECK(gravelLookups > lookupsBeforeReady);
     CHECK(consumed == 0 && harvested == beforeHarvest && soilSpawned == 0 && gravelSpawned == 0);
     run(L, "assert(uid and slot_seen and store.get('tracked_crusher','crusher_'..uid)==false)",
         "Tracked step ready before render registration");
     addLoader(R);
-    registerCrusher(R, CrusherKind::TrackedRender, &machine);
+    registerCrusher(R, renderKind, &machine);
+    lua_pushnumber(R, stopSound); lua_setglobal(R, "stop_sound");
     run(R, observe, "Tracked render observers", true);
-    ticks(R, 12, 60, true);
+    ticks(R, hz / 5, hz, true);
     run(R, "assert(not sounds and uid and store.get('tracked_crusher','crusher_'..uid)==false)", "initial off store", true);
 
-    tick(L, true);
+    if (gmm) run(L, R"(
+        assert(#logs==9)
+        local found={}
+        for _, line in ipairs(logs) do
+            local name, id = string.match(line, 'registered material (%w[%w_]*) id=(%d+)$')
+            if name then found[name]=tonumber(id)
+            else
+                name=assert(string.match(line, 'material not registered by game/runtime: ([%w_]+)$'))
+                found[name]=false
+            end
+        end
+        assert(found.gravel==4 and found.dirt==3 and found.quartz_gravel==5 and found.gold_paydirt==7)
+        for _, name in ipairs({'gold_concentrate','fine_tailings','coarse_tailings','oversize_rock','gold'}) do
+            assert(found[name]==false)
+        end
+    )", "GMM optional material startup");
+
+    tick(L, true, hz);
     run(L, "assert(notice=='Crusher on, it runs on when you leave'); unseated=true", "Tracked on");
-    ticks(L, 12);
+    ticks(L, hz / 5, hz);
     CHECK(looseTaken > 0 && soilSpawned == 0 && gravelSpawned == 0);
     run(L, "assert(written and written ~= '')", "material held inside on the way to the screen");
     lua_getglobal(L, "written");
     size_t noteSize;
     const char* note = lua_tolstring(L, -1, &noteSize);
     lua_pushlstring(R, note, noteSize); lua_setglobal(R, "expected_note"); lua_pop(L, 1);
-    const auto beforeRender = looseTaken;
-    ticks(R, 12, 60, true);
+    const auto beforeRender = worldCalls;
+    ticks(R, hz / 5, hz, true);
     run(R, R"(
         assert(sounds and last_sound>0.02)
         assert(type(store.get('tracked_crusher','crusher_'..uid))=='number')
         assert(recalled==expected_note)
     )", "render shares running state and stash", true);
+    if (gmm) run(R, R"(
+        assert(sounds==1 and last_sound==1 and drive_load>0)
+        assert(angles.roll_rear>0 and angles.roll_front==-angles.roll_rear)
+    )", "GMM rolls and running sound", true);
 
     lua_getglobal(L, "uid"); CHECK(lua_isnumber(L, -1));
     const int uid = lua_tointeger(L, -1); lua_pop(L, 1);
@@ -547,110 +641,292 @@ static void trackedContract(const char* stepPath, const char* renderPath) {
         store.set('tracked_crusher', key, false)
         assert(store.get('tracked_crusher', key)==current)
     )", "render cannot mutate the world", true);
-    CHECK(looseTaken == beforeRender && !consumed && !gravelSpawned && !soilSpawned);
+    if (gmm) run(R, R"(
+        assert(crusher_rocks.grains(slot_seen,10,20,30,0,1,0,0,0,1,-.55,.06,-2.1,.55,.5,-.75,2.649651,-2.8,-4.95,2.8,-.45,1.25,8)==nil)
+        assert(crusher_rocks.material('gold_paydirt')==nil)
+    )", "GMM render cannot harvest or resolve materials", true);
+    CHECK(worldCalls == beforeRender && !consumed && !gravelSpawned && !soilSpawned);
 
     registerCrusher(other, CrusherKind::Tracked, &otherMachine);
     lua_pushinteger(other, uid); lua_setglobal(other, "foreign_uid");
     lua_pushinteger(other, slot); lua_setglobal(other, "foreign_slot");
+    if (trackedStep) {
+        addLoader(other);
+        machineFixture(other);
+        run(other, *trackedStep, "Workshop Tracked step beside GMM");
+        ticks(other, 2, hz);
+    }
     run(other, "crusher_rocks.session()", "bootstrap second Tracked"); service(other);
-    run(other, R"(
-        local own=crusher_rocks.name(10,20,30,0)
-        assert(own and own~=foreign_uid)
+    const char* isolated = R"(
+        own_uid=crusher_rocks.name(10,20,30,0)
+        assert(own_uid and own_uid~=foreign_uid)
         assert(crusher_rocks.open('crusher_'..foreign_uid)==nil)
         assert(crusher_rocks.stash(foreign_slot)==nil)
         assert(store.get('tracked_crusher','crusher_'..foreign_uid)==nil)
-        assert(store.get('tracked_crusher','crusher_'..own)==nil)
-    )", "same-pose Tracked identities are isolated");
+    )";
+    run(other, isolated, "same-pose machine identities are isolated");
+    lua_State* clone = nullptr;
+    int cloneMachine;
+    if (trackedStep) {
+        clone = newScript(root);
+        registerCrusher(clone, kind, &cloneMachine);
+        machineFixture(clone);
+        addLoader(clone);
+        run(clone, step, "second Workshop GMM step");
+        ticks(clone, 2, hz);
+        lua_pushinteger(clone, uid); lua_setglobal(clone, "foreign_uid");
+        lua_pushinteger(clone, slot); lua_setglobal(clone, "foreign_slot");
+        run(clone, isolated, "same-pose GMM identities are isolated");
+        lua_getglobal(other, "own_uid");
+        lua_pushnumber(clone, lua_tonumber(other, -1)); lua_setglobal(clone, "tracked_uid"); lua_pop(other, 1);
+        run(clone, R"(
+            assert(own_uid~=tracked_uid and store.get('tracked_crusher','crusher_'..tracked_uid)==nil)
+            assert(store.get('tracked_crusher','crusher_'..own_uid)==false)
+        )", "second GMM stays off and has no access to Tracked state");
+        const int before = worldCalls;
+        run(other, R"(
+            local own=crusher_rocks.name(10,20,30,0)
+            assert(store.get('tracked_crusher','crusher_'..own)==false)
+            local slot=assert(crusher_rocks.open('crusher_'..own))
+            assert(crusher_rocks.grains(slot,10,20,30,0,1,0,0,0,1,-.55,.06,-2.1,.55,.5,-.75,2.649651,-2.8,-4.95,2.8,-.45,1.25,8)==nil)
+            assert(crusher_rocks.material('gold_paydirt')==nil)
+            store.set('tracked_crusher','crusher_'..foreign_uid,false)
+            crusher_rocks.stash(foreign_slot,'wrong machine')
+        )", "Tracked profile rejects GMM grain arguments, material, and foreign writes");
+        CHECK(worldCalls == before);
+        run(R, "assert(type(store.get('tracked_crusher','crusher_'..uid))=='number' and crusher_rocks.stash(slot_seen)==expected_note)",
+            "Tracked cannot change the live GMM's state", true);
 
-    ticks(L, 600);
+        if (titanV7Step) {
+            auto* T = newScript(root);
+            registerCrusher(T, CrusherKind::TitanV7);
+            machineFixture(T);
+            addLoader(T);
+            run(T, *titanV7Step, "Workshop Titan v7 beside GMM and Tracked");
+            ticks(T, 2, hz);
+            lua_pushinteger(T, slot); lua_setglobal(T, "gmm_slot");
+            lua_getglobal(other, "own_uid");
+            lua_pushnumber(T, lua_tonumber(other, -1)); lua_setglobal(T, "tracked_slot"); lua_pop(other, 1);
+            run(T, R"(
+                slot=assert(crusher_rocks.name(10,20,30,0))
+                assert(crusher_rocks.open('titan_xr_'..slot)==slot)
+                assert(slot~=gmm_slot and slot~=tracked_slot and store==nil and crusher_rocks.stash==nil)
+                assert(crusher_rocks.open('titan_xr_'..gmm_slot)==nil and crusher_rocks.open('titan_xr_'..tracked_slot)==nil)
+            )", "Titan v7 owns a distinct slot and no paired store");
+            lua_getglobal(T, "slot");
+            for (auto* paired : {L, other}) {
+                lua_pushnumber(paired, lua_tonumber(T, -1)); lua_setglobal(paired, "titan_slot");
+                run(paired, R"(
+                    assert(crusher_rocks.open('crusher_'..titan_slot)==nil)
+                    assert(crusher_rocks.stash(titan_slot)==nil)
+                    assert(store.get('tracked_crusher','crusher_'..titan_slot)==nil)
+                )", "paired machine cannot access the Titan slot or store");
+            }
+            forgetCrusherVm(T);
+        }
+    }
+
+    ticks(L, 10 * hz, hz);
     CHECK(exclusions > 0 && sawOtherJawCandidate && jawConsumes == 3 && consumed == 2 && looseTaken == 100);
-    expectTrackedOutput(220, 40);
+    expectSortedOutput(220, 40);
     run(R, "assert(store.get('tracked_crusher','crusher_'..uid)==2)", "render sees both jaw bites", true);
     run(L, "fold=17", "fold side conveyor");
     looseStock = 100;
-    ticks(L, 600);
-    expectTrackedOutput(320, 40);
+    ticks(L, 10 * hz, hz);
+    expectSortedOutput(320, 40);
     run(L, "fold=15", "hold above unfold threshold");
     looseStock = 100;
-    ticks(L, 600);
-    expectTrackedOutput(420, 40);
+    ticks(L, 10 * hz, hz);
+    expectSortedOutput(420, 40);
     run(L, "fold=12; unseated=false", "unfold side conveyor and enter seat");
     looseStock = 100;
-    ticks(L, 600);
-    expectTrackedOutput(480, 80);
+    ticks(L, 10 * hz, hz);
+    expectSortedOutput(480, 80);
     const auto previousSide = sideOut;
     looseStock = 100;
-    ticks(L, 30);
+    ticks(L, hz / 2, hz);
     CHECK(sideOut == previousSide && foldedDrops == 0);
     run(L, "fold=17", "fold with material on the side conveyor");
-    ticks(L, 600);
+    ticks(L, 10 * hz, hz);
     CHECK(foldedDrops > 0 && sideOut == previousSide);
     CHECK(soilSpawned + gravelSpawned >= 658 && soilSpawned + gravelSpawned <= 660);
 
-    tick(L, true);
+    if (gmm) {
+        looseMaterial = paydirt;
+        looseStock = 100;
+        ticks(L, 10 * hz, hz);
+        CHECK(paydirtSpawned >= 99 && paydirtSpawned <= 100);
+        ticks(R, 12 * hz, hz, true);
+        run(R, "assert(#logs==0 and sounds==2 and last_sound==1)", "GMM render loops sound without material startup", true);
+    }
+
+    tick(L, true, hz);
     run(L, "assert(notice=='Crusher off')", "Tracked off");
     looseStock = 100;
     const int offHarvest = harvested;
-    ticks(L, 120);
+    ticks(L, 2 * hz, hz);
     CHECK(harvested == offHarvest && looseStock == 100);
-    ticks(R, 12, 60, true);
-    run(R, "assert(last_sound==0.02 and store.get('tracked_crusher','crusher_'..uid)==false)", "render sees Tracked switch off", true);
+    ticks(R, hz / 5, hz, true);
+    run(R, "assert(last_sound==stop_sound and store.get('tracked_crusher','crusher_'..uid)==false)", "render sees switch off", true);
 
     // A copied machine must not take over processing when the site goes online.
     mode = CrusherSession::Multiplayer;
     const int beforeOnline = worldCalls;
-    run(R, "remote_copy=true", "remote Tracked copy", true);
-    tick(L, true);
-    for (int i = 0; i < 30; ++i) {
-        tick(L);
-        tick(R, false, 60, true);
+    run(R, "remote_copy=true", "remote copy", true);
+    tick(L, true, hz);
+    for (int i = 0; i < hz / 2; ++i) {
+        tick(L, false, hz);
+        tick(R, false, hz, true);
     }
+    run(L, R"(
+        assert(store.get('tracked_crusher','crusher_'..uid)==nil and crusher_rocks.stash(slot_seen)==nil)
+        store.set('tracked_crusher','crusher_'..uid,42)
+        crusher_rocks.stash(slot_seen,'online write')
+    )", "online step cannot write state or stash");
     CHECK(worldCalls == beforeOnline);
 
     mode = CrusherSession::SinglePlayer;
-    run(R, "remote_copy=false", "local Tracked copy", true);
-    ticks(L, 2);
-    tick(L, true);
+    run(R, "remote_copy=false", "local copy", true);
+    service(L);
+    run(L, R"(
+        assert(crusher_rocks.session()==0)
+        assert(store.get('tracked_crusher','crusher_'..uid)==false)
+        assert(crusher_rocks.stash(slot_seen)~='online write')
+    )", "online writes did not persist");
+    ticks(L, 2, hz);
+    tick(L, true, hz);
     run(L, "assert(notice=='Crusher on, it runs on when you leave')", "Tracked running before step teardown");
-    ticks(R, 12, 60, true);
+    ticks(R, hz / 5, hz, true);
     run(R, "assert(last_sound>0.02); running_sounds=sounds", "render hears Tracked before step teardown", true);
     forgetCrusherVm(L);
     forgetCrusherVm(other);
+    if (clone) forgetCrusherVm(clone);
     lua_close(root);
     const int beforeRenderAfterTeardown = worldCalls;
-    ticks(R, 120, 60, true);
-    run(R, "assert(last_sound==0.02 and sounds==running_sounds+1 and drive_load==0)",
-        "render stops after Tracked step teardown", true);
+    ticks(R, 2 * hz, hz, true);
+    run(R, "assert(last_sound==stop_sound and sounds==running_sounds+1 and drive_load==0)",
+        "render stops after step teardown", true);
     CHECK(worldCalls == beforeRenderAfterTeardown);
     forgetCrusherVm(R);
     lua_close(renderRoot);
-    std::puts("Tracked: late registration, switching, double jaw, internal feed, sorting, fold hysteresis, VM sharing and render teardown passed");
+    std::printf("%s %d Hz: late registration, switching, both jaws, sorting, fold, isolation and render passed\n",
+        gmm ? "GMM" : "Tracked", hz);
+}
+
+static void checkTuning(const std::string& original, CrusherKind kind, const Settings& config) {
+    for (const auto wrong : {CrusherKind::Titan, CrusherKind::TitanV7, CrusherKind::Tracked,
+                            CrusherKind::TrackedRender, CrusherKind::Gmm, CrusherKind::GmmRender}) {
+        if (wrong == kind) continue;
+        auto source = original;
+        CHECK(!tuneSource(source, wrong, config) && source == original);
+    }
+    auto edited = original;
+    edited[0] = ' ';
+    const auto expected = edited;
+    CHECK(!tuneSource(edited, kind, config) && edited == expected);
+}
+
+static void tunedGmmContract(std::string step, std::string render, CrusherKind kind, const Settings& config) {
+    resetWorld();
+    gmm = isGmm(kind);
+    tracked = true;
+    rocks.assign(24, true);
+    rockVolume = .25;
+    const auto renderKind = gmm ? CrusherKind::GmmRender : CrusherKind::TrackedRender;
+    CHECK(tuneSource(step, kind, config) && tuneSource(render, renderKind, config));
+
+    constexpr int hz = 30, sampleSeconds = 10;
+    int machine;
+    auto* root = newVm();
+    auto* L = newScript(root);
+    auto* R = newScript(root);
+    registerCrusher(L, kind, &machine);
+    registerCrusher(R, renderKind, &machine);
+    machineFixture(L);
+    machineFixture(R);
+    addLoader(L);
+    addLoader(R);
+    run(L, step, "custom settings step");
+    run(R, render, "custom settings render", true);
+    ticks(L, 2, hz);
+    tick(L, true, hz);
+    ticks(L, 12 * hz, hz);
+    ticks(R, 2 * hz, hz, true);
+    run(R, "previous_pulley=angles.main_pulley", "pulley before steady render tick", true);
+    tick(R, false, hz, true);
+    lua_pushnumber(R, gmm ? .5 : 1); lua_setglobal(R, "speed_scale");
+    run(R, R"(
+        local advance=(angles.main_pulley-previous_pulley)%360
+        assert(math.abs(advance-math.deg(speed_scale*2.6/30/.135))<1e-6)
+        if speed_scale==0.5 then
+            assert(last_sound==1 and drive_load>0)
+            assert(angles.roll_rear>0 and angles.roll_front==-angles.roll_rear)
+        end
+    )", "configured render speed, sound and rollers", true);
+
+    const int before = gravelSpawned;
+    ticks(L, sampleSeconds * hz, hz);
+    const double rate = (gravelSpawned - before) * BeltGrainVolume / sampleSeconds;
+    CHECK(std::abs(rate - (gmm ? .21 : .28)) < .003);
+    ticks(L, 90 * hz, hz);
+    const double output = gravelSpawned * BeltGrainVolume;
+    const double expected = rocks.size() * rockVolume * (gmm ? 3 : 2);
+    CHECK(consumed == static_cast<int>(rocks.size()) && soilSpawned == 0);
+    CHECK(std::abs(output - expected) < 1.01 * BeltGrainVolume);
+    forgetCrusherVm(L);
+    forgetCrusherVm(R);
+    lua_close(root);
+    std::printf("%s with custom GMM settings at 30 Hz: %.3f m³/s gravel, %.1fx yield\n",
+        gmm ? "GMM" : "Tracked", rate, output / (rocks.size() * rockVolume));
 }
 
 int main(int argc, char** argv) {
-    if (argc != 2 && argc != 4) {
-        std::fprintf(stderr, "usage: bindings /path/to/xr_step.luau [/path/to/step.luau /path/to/render.luau]\n"
+    if (argc != 2 && argc != 4 && argc != 6) {
+        std::fprintf(stderr, "usage: bindings TITAN_STEP [TRACKED_STEP TRACKED_RENDER [GMM_STEP GMM_RENDER]]\n"
                              "       bindings --tracked /path/to/step.luau /path/to/render.luau\n");
         return 2;
     }
     initApi();
     if (argc == 4 && std::string_view(argv[1]) == "--tracked") {
-        trackedContract(argv[2], argv[3]);
+        for (int hz : {30, 60}) pairedContract(readSource(argv[2]), readSource(argv[3]), CrusherKind::Tracked, hz);
         return 0;
     }
     const auto original = readSource(argv[1]);
-    const int baselineResult = baseline(original);
-    if (argc == 2) return baselineResult;
-
     const Settings defaults;
     auto titan = original;
-    CHECK(tuneSource(titan, CrusherKind::Titan, defaults) && titan != original);
-    for (int hz : {30, 60}) titanStoppedBlockage(titan, hz);
-    for (int hz : {30, 60}) {
-        titanThroughput(original, hz, .48, true);
-        titanThroughput(titan, hz, 1.44, true);
-        titanThroughput(titan, hz, 1.44, false);
+    auto titanKind = CrusherKind::Titan;
+    if (!tuneSource(titan, titanKind, defaults)) {
+        titanKind = CrusherKind::TitanV7;
+        CHECK(tuneSource(titan, titanKind, defaults));
     }
-    trackedContract(argv[2], argv[3]);
+    CHECK(titan != original);
+    checkTuning(original, titanKind, defaults);
+    const int baselineResult = baseline(original, titanKind);
+    if (argc == 2) return baselineResult;
+
+    const auto trackedStep = readSource(argv[2]), trackedRender = readSource(argv[3]);
+    for (int hz : {30, 60}) titanStoppedBlockage(titan, titanKind, hz);
+    for (int hz : {30, 60}) {
+        titanThroughput(original, titanKind, hz, .48, true);
+        titanThroughput(titan, titanKind, hz, 1.44, true);
+        titanThroughput(titan, titanKind, hz, 1.44, false);
+        pairedContract(trackedStep, trackedRender, CrusherKind::Tracked, hz);
+    }
+    if (argc == 6) {
+        const auto gmmStep = readSource(argv[4]), gmmRender = readSource(argv[5]);
+        Settings config;
+        config.gmmSpeed = 0.5;
+        config.gmmYield = 3;
+        for (const auto kind : {CrusherKind::Gmm, CrusherKind::GmmRender}) {
+            const auto& stock = isRender(kind) ? gmmRender : gmmStep;
+            auto source = stock;
+            CHECK(tuneSource(source, kind, defaults) && source == stock);
+            checkTuning(stock, kind, config);
+        }
+        tunedGmmContract(gmmStep, gmmRender, CrusherKind::Gmm, config);
+        tunedGmmContract(trackedStep, trackedRender, CrusherKind::Tracked, config);
+        const auto* v7Step = titanKind == CrusherKind::TitanV7 ? &original : nullptr;
+        for (int hz : {30, 60}) pairedContract(gmmStep, gmmRender, CrusherKind::Gmm, hz, &trackedStep, v7Step);
+    }
     return baselineResult;
 }

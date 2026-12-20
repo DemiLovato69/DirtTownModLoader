@@ -40,7 +40,7 @@ struct ProcessingStats {
     double activeTime = 0, blockedTime = 0, tickDt = 0;
     std::array<double, 3> backlog{};
     std::uint64_t attempts = 0, rejected = 0;
-    bool tracked = false, running = false, started = false;
+    bool tracked = false, gmm = false, running = false, started = false;
     bool active = false, blocked = false;
 
     void recordBelt(const CrusherBelt& request, const CrusherBeltResult& result) noexcept {
@@ -65,11 +65,12 @@ struct ProcessingStats {
         active = blocked = running = false;
         // Keep counting running time across gaps in feed without emitting empty reports.
         if (activeTime < 10 || !(rock > 0 || loose > 0 || accepted > 0 || discharged > 0 || attempts)) return;
+        const char* label = gmm ? "GMM" : tracked ? "Tracked" : "Titan";
         std::fprintf(stderr, "[DirtTown %s crusher %u] %.1f s of active simulation: rock in %.3f m³, loose in %.3f m³, "
                      "output accepted %.3f m³, discharged %.3f m³ (%.3f m³/s); belt backlog main %.3f, "
                      "side %.3f, feed %.3f m³; placements rejected %llu/%llu, blocked %.2f s\n",
-                     tracked ? "Tracked" : "Titan", static_cast<unsigned>(id), activeTime, rock, loose, accepted,
-                     discharged, discharged / activeTime, backlog[0], backlog[1], backlog[2],
+                     label, static_cast<unsigned>(id), activeTime, rock, loose, accepted, discharged,
+                     discharged / activeTime, backlog[0], backlog[1], backlog[2],
                      static_cast<unsigned long long>(rejected), static_cast<unsigned long long>(attempts), blockedTime);
         rock = loose = accepted = discharged = activeTime = blockedTime = 0;
         attempts = rejected = 0;
@@ -185,6 +186,7 @@ std::optional<CrusherId> name(CrusherVec3, CrusherId previous) noexcept {
         const auto id = nextId.fetch_add(1, std::memory_order_relaxed);
         if (id > std::numeric_limits<CrusherId>::max()) return {};
         machine->id = static_cast<CrusherId>(id);
+        machine->stats.gmm = isGmmCrusherVm(call.vm);
     }
     machine->step = Step::Refreshed;
     return machine->id;

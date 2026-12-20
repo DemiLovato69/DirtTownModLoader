@@ -3,8 +3,16 @@ import argparse, hashlib, os, platform, shutil, subprocess, tempfile
 from pathlib import Path
 
 SHA256 = "d0f3514eacdf82b1f18f396dafa2279f676096b360fa759e8c6e7d7367d93a00"
-STEP_SHA256 = "640b353489305f82938a8b758f35d25c8bb57a34cbe63e336583a9453f5b178f"
+WORKSHOP_SHA256 = {
+    "3858541653/xr_step.luau": "640b353489305f82938a8b758f35d25c8bb57a34cbe63e336583a9453f5b178f",
+    "3859130812/xr_step.luau": "6f68e5d720099b57a39391693d328e2119c4b2146484da75b52d63b0bcb0378a",
+    "3857457528/step.luau": "a301b9eb8cd308875c7a709b6529a6ae45c1acfa3baa188039d3f1fa4e7f64f1",
+    "3857457528/render.luau": "aaedfaf20270d4e56013554fdc81b20ce91762671b3906b6e37568c5c98f6aed",
+    "3858491964/step.luau": "ad12f8110a8d97445e7a6f5123e567b15157267efbe45664ad1c7a9f30a91c1d",
+    "3858491964/render.luau": "4cc641fd0fac8103a9afd81b5a01a71dbf082befd7aedac91976d781471f956c",
+}
 TUNING = "Titan: Workshop step tuning smoke passed"
+GMM_VERIFIED = "Titan: GMM Workshop scripts verified"
 READY = "Titan: ready for Dirt Town 25c710534b58"
 CALLBACKS = "Titan: ARM64 callbacks installed"
 VERSION = "Dirt Town 0.2.0 (25c710534b58)"
@@ -38,14 +46,19 @@ with tempfile.TemporaryDirectory(prefix="dirt-town-mac-") as tmp:
     workshop.mkdir()
     source = os.environ.get("DIRT_TOWN_WORKSHOP")
     if source:
-        for name in ("3858541653/xr_step.luau", "3857457528/step.luau", "3857457528/render.luau"):
+        for name in WORKSHOP_SHA256:
             installed = Path(source) / name
             if installed.is_file():
                 destination = workshop / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(installed, destination)
-    step = workshop / "3858541653/xr_step.luau"
-    recognized = step.is_file() and hashlib.sha256(step.read_bytes()).hexdigest() == STEP_SHA256
+    recognized = [name for name, digest in WORKSHOP_SHA256.items()
+                  if (workshop / name).is_file() and
+                  hashlib.sha256((workshop / name).read_bytes()).hexdigest() == digest]
+    titan_recognized = any(name in recognized for name in
+                           ("3858541653/xr_step.luau", "3859130812/xr_step.luau"))
+    gmm_recognized = all(name in recognized for name in
+                         ("3858491964/step.luau", "3858491964/render.luau"))
     env.update(HOME=str(home), CFFIXED_USER_HOME=str(home),
                DIRT_TOWN_WORKSHOP=str(workshop),
                DIRT_TOWN_CRUSHER_CONFIG=str(root / "mac_crushers.toml"),
@@ -76,10 +89,17 @@ with tempfile.TemporaryDirectory(prefix="dirt-town-mac-") as tmp:
     check("Dirt Town", result, READY)
     check("Dirt Town", result, "Titan: embedded Luau VM passed")
     check("Dirt Town", result, CALLBACKS)
-    if recognized:
+    for name in recognized:
+        check("Dirt Town", result, f"Titan: verified {name}")
+    if titan_recognized:
         check("Dirt Town", result, TUNING)
+    if gmm_recognized:
+        check("Dirt Town", result, GMM_VERIFIED)
     shutil.copy2(staged, root / "Unrecognized")
     rejected = run("Unrecognized")
     check("Unrecognized", rejected, "Titan: unsupported executable; bootstrap disabled", (READY, CALLBACKS))
     print(READY)
-    print(TUNING if recognized else "Titan: Workshop step tuning not checked (missing or unrecognized source)")
+    for name in recognized:
+        print(f"Titan: verified {name}")
+    print(TUNING if titan_recognized else "Titan: Workshop step tuning not checked (missing or unrecognized source)")
+    print(GMM_VERIFIED if gmm_recognized else "Titan: GMM Workshop scripts not checked (missing or unrecognized source)")
